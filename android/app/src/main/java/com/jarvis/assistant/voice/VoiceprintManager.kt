@@ -738,15 +738,19 @@ object VoiceprintManager {
         return computePitchFromShorts(samples)
     }
 
-    private fun computePitchFromShorts(samples: ShortArray): Float? {
+    private fun extractPitchF0s(
+        samples: ShortArray,
+        minRms: Double,
+        minCorr: Double
+    ): MutableList<Float> {
         val sampleCount = samples.size
-        if (sampleCount < 640) return null
+        val frameF0s = mutableListOf<Float>()
+        if (sampleCount < 640) return frameF0s
 
         val frameLen = 640 // 40ms @ 16kHz
         val step = 320     // 20ms hop
         val minLag = 45    // ~355Hz upper vocal limit
         val maxLag = 228   // ~70Hz lower vocal limit
-        val frameF0s = mutableListOf<Float>()
 
         var offset = 0
         while (offset + frameLen <= sampleCount) {
@@ -756,7 +760,7 @@ object VoiceprintManager {
                 energy += v * v
             }
             val rms = sqrt(energy / frameLen)
-            if (rms >= 420.0) {
+            if (rms >= minRms) {
                 var bestCorr = 0.0
                 var bestLag = -1
                 for (tau in minLag..maxLag) {
@@ -780,7 +784,7 @@ object VoiceprintManager {
                         }
                     }
                 }
-                if (bestCorr >= 0.50 && bestLag > 0) {
+                if (bestCorr >= minCorr && bestLag > 0) {
                     val f0 = 16000.0f / bestLag.toFloat()
                     if (f0 in 65f..360f) {
                         frameF0s.add(f0)
@@ -789,7 +793,24 @@ object VoiceprintManager {
             }
             offset += step
         }
+        return frameF0s
+    }
 
+    /**
+     * Checks whether a PCM16 16kHz buffer contains genuine periodic human vocal pitch
+     * rather than broadband fan/wind/room static noise.
+     */
+    fun hasHumanSpeechActivity(pcmBytes: ByteArray): Boolean {
+        val sampleCount = pcmBytes.size / 2
+        if (sampleCount < 640) return false
+        val shorts = ShortArray(sampleCount)
+        ByteBuffer.wrap(pcmBytes).order(ByteOrder.LITTLE_ENDIAN).asShortBuffer().get(shorts)
+        val frameF0s = extractPitchF0s(shorts, minRms = 195.0, minCorr = 0.44)
+        return frameF0s.size >= 2
+    }
+
+    private fun computePitchFromShorts(samples: ShortArray): Float? {
+        val frameF0s = extractPitchF0s(samples, minRms = 420.0, minCorr = 0.50)
         if (frameF0s.size < 3) return null
         frameF0s.sort()
         return frameF0s[frameF0s.size / 2]
@@ -869,8 +890,8 @@ object VoiceprintManager {
     }
 
     /**
-     * Gentle dynamic speech gain normalization for soft/far-field recordings before cloud STT,
-     * preserving natural headroom without clipping.
+     * Gentle dynamic speech gain normalization for genuinely voiced soft recordings before cloud STT,
+     * keeping gain conservative (<= 2.2x) so ambient noise is never amplified into false speech.
      */
     fun normalizeSoftSpeechPcm(pcmBytes: ByteArray): ByteArray {
         val sampleCount = pcmBytes.size / 2
@@ -882,9 +903,10 @@ object VoiceprintManager {
             val a = kotlin.math.abs(s.toInt())
             if (a > maxAbs) maxAbs = a
         }
-        // Boost only genuinely quiet commands (peak between 450 and 9500); leave normal/loud speech untouched
-        if (maxAbs !in 450..9500) return pcmBytes
-        val gain = (14000.0 / maxAbs.toDouble()).coerceIn(1.2, 3.8)
+        // Only boost verified voiced soft speech (peak 900..7500); never amplify unvoiced static/noise
+        if (maxAbs !in 900..7500) return pcmBytes
+        if (extractPitchF0s(shorts, minRms = 195.0, minCorr = 0.44).size < 2) return pcmBytes
+        val gain = (11000.0 / maxAbs.toDouble()).coerceIn(1.15, 2.2)
         val out = ByteArray(pcmBytes.size)
         val outBuf = ByteBuffer.wrap(out).order(ByteOrder.LITTLE_ENDIAN).asShortBuffer()
         for (i in 0 until sampleCount) {

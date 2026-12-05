@@ -69,7 +69,7 @@ class PassiveVoiceCaptureEngine(
         const val SAMPLE_RATE = 16000
         private const val CHUNK_BYTES = 1024 // 32ms @ 16kHz PCM16 mono
         private const val PRE_ROLL_FRAMES = 10 // ~320ms pre-roll so starting consonants never clip
-        private const val ONSET_FRAMES_REQUIRED = 2 // ~64ms fast normal-voice trigger
+        private const val ONSET_FRAMES_REQUIRED = 3 // ~96ms sustained voice trigger (blocks single spikes/clicks)
         private const val END_SILENCE_MS = 320L
         private const val MIN_UTTERANCE_MS = 260L
         private const val MAX_UTTERANCE_MS = 5500L
@@ -77,23 +77,30 @@ class PassiveVoiceCaptureEngine(
         private const val BYTES_PER_MS = 32 // 16000 * 2 / 1000
 
         /**
-         * Computes speech-band (high-passed ~300Hz+) RMS of PCM16 audio.
-         * Attenuates fan/wind/AC/handling rumble by ~15-19dB while preserving human speech formants & consonants.
+         * Computes voice-bandpass (4-tap FIR: 0.25 * (x[n] + x[n-1] - x[n-2] - x[n-3])) RMS.
+         * Attenuates <150Hz fan/wind rumble (-28dB), >6kHz mic hiss, and broadband white noise (-6dB),
+         * while preserving 1kHz-4.5kHz human speech formants & consonants.
          */
         private fun computeSpeechBandRms(pcmBytes: ByteArray, length: Int): Double {
             val count = length / 2
-            if (count <= 1) return 0.0
-            var prev = ((pcmBytes[1].toInt() shl 8) or (pcmBytes[0].toInt() and 0xFF)).toShort().toDouble()
+            if (count <= 3) return 0.0
+            fun sampleAt(byteIdx: Int): Double =
+                ((pcmBytes[byteIdx + 1].toInt() shl 8) or (pcmBytes[byteIdx].toInt() and 0xFF)).toShort().toDouble()
+            var p1 = sampleAt(4)
+            var p2 = sampleAt(2)
+            var p3 = sampleAt(0)
             var sumSq = 0.0
-            var idx = 2
+            var idx = 6
             while (idx + 1 < length) {
-                val sample = ((pcmBytes[idx + 1].toInt() shl 8) or (pcmBytes[idx].toInt() and 0xFF)).toShort().toDouble()
-                val hp = sample - 0.90 * prev
-                prev = sample
-                sumSq += hp * hp
+                val sample = sampleAt(idx)
+                val bp = 0.25 * (sample + p1 - p2 - p3)
+                p3 = p2
+                p2 = p1
+                p1 = sample
+                sumSq += bp * bp
                 idx += 2
             }
-            return kotlin.math.sqrt(sumSq / (count - 1).coerceAtLeast(1))
+            return kotlin.math.sqrt(sumSq / (count - 3).coerceAtLeast(1))
         }
 
         private const val ASR_DIR_NAME = "vosk-model-en-in"
@@ -847,9 +854,13 @@ class PassiveVoiceCaptureEngine(
         var onsetFrames = 0
         var lastVoiceMs = 0L
         var activeSpeechMs = 0L
+        var continuousActiveMs = 0L
+        var lastContinuousPitchCheckMs = 0L
+        var utteranceStartBandFloor = 65.0
         var peakRms = 0.0
         var peakSpeechBandRms = 0.0
-        var quietSpeechFloorRms = 65.0
+        var ambientRmsFloor = 140.0
+        var bandFloorRms = 65.0
         var consecutiveZeroFrames = 0
         var exitedDueToZeroMute = false
 
@@ -910,18 +921,25 @@ class PassiveVoiceCaptureEngine(
                 }
 
                 if (!inSpeech) {
-                    // Track true ambient speech-band floor (attenuates fan/wind rumble so quiet human voice pops at >2x SNR!)
-                    quietSpeechFloorRms = if (speechRms < quietSpeechFloorRms * 1.45) {
-                        (quietSpeechFloorRms * 0.88 + speechRms * 0.12).coerceIn(32.0, 210.0)
+                    // Adapt uncapped ambient & voice-band floors dynamically so fan/room hiss never locks VAD
+                    ambientRmsFloor = if (rms < ambientRmsFloor * 1.40) {
+                        (ambientRmsFloor * 0.86 + rms * 0.14).coerceIn(55.0, 1800.0)
                     } else {
-                        (quietSpeechFloorRms * 0.996 + minOf(speechRms, 260.0) * 0.004).coerceIn(32.0, 210.0)
+                        (ambientRmsFloor * 0.990 + minOf(rms, ambientRmsFloor * 2.5) * 0.010).coerceIn(55.0, 1800.0)
                     }
-                    val onsetSpeechThreshold = maxOf(105.0, quietSpeechFloorRms * 2.10).coerceAtMost(320.0)
+                    bandFloorRms = if (speechRms < bandFloorRms * 1.40) {
+                        (bandFloorRms * 0.86 + speechRms * 0.14).coerceIn(28.0, 800.0)
+                    } else {
+                        (bandFloorRms * 0.990 + minOf(speechRms, bandFloorRms * 2.5) * 0.010).coerceIn(28.0, 800.0)
+                    }
+
+                    val onsetBandThreshold = maxOf(95.0, bandFloorRms * 2.15)
+                    val onsetRmsThreshold = maxOf(165.0, ambientRmsFloor * 1.75)
 
                     preRoll.addLast(chunk.copyOf(readBytes))
                     while (preRoll.size > PRE_ROLL_FRAMES) preRoll.removeFirst()
 
-                    if (speechRms >= onsetSpeechThreshold) {
+                    if (speechRms >= onsetBandThreshold && rms >= onsetRmsThreshold) {
                         onsetFrames++
                         if (rms > peakRms) peakRms = rms
                         if (speechRms > peakSpeechBandRms) peakSpeechBandRms = speechRms
@@ -929,6 +947,9 @@ class PassiveVoiceCaptureEngine(
                             inSpeech = true
                             lastVoiceMs = now
                             activeSpeechMs = (onsetFrames * 32L)
+                            continuousActiveMs = activeSpeechMs
+                            lastContinuousPitchCheckMs = 0L
+                            utteranceStartBandFloor = bandFloorRms
                             utterancePcm.reset()
                             spkAccumulator = SpkAccumulator()
                             recognizer.reset()
@@ -952,10 +973,33 @@ class PassiveVoiceCaptureEngine(
                 if (rms > peakRms) peakRms = rms
                 if (speechRms > peakSpeechBandRms) peakSpeechBandRms = speechRms
 
-                val offsetSpeechThreshold = maxOf(82.0, quietSpeechFloorRms * 1.55).coerceAtMost(250.0)
-                if (speechRms >= offsetSpeechThreshold) {
+                // Peak-proportional offset hysteresis ensures speech returns cleanly to silence in 320ms
+                val offsetBandThreshold = maxOf(78.0, utteranceStartBandFloor * 1.45, peakSpeechBandRms * 0.24)
+                if (speechRms >= offsetBandThreshold) {
                     lastVoiceMs = now
-                    activeSpeechMs += (readBytes / BYTES_PER_MS).toLong()
+                    val chunkMs = (readBytes / BYTES_PER_MS).toLong()
+                    activeSpeechMs += chunkMs
+                    continuousActiveMs += chunkMs
+                } else {
+                    continuousActiveMs = 0L
+                }
+
+                // Self-healing bailout: if steady ambient noise keeps offset pinned for >1.4s without vocal pitch,
+                // exit immediately and lift noise floors instead of locking until MAX_UTTERANCE_MS (5.5s).
+                var stuckNoiseBailout = false
+                if (continuousActiveMs >= 1400L && (now - lastContinuousPitchCheckMs) >= 480L) {
+                    lastContinuousPitchCheckMs = now
+                    val curBytes = utterancePcm.toByteArray()
+                    val tailBytes = if (curBytes.size > 19200) {
+                        curBytes.copyOfRange(curBytes.size - 19200, curBytes.size)
+                    } else {
+                        curBytes
+                    }
+                    if (!VoiceprintManager.hasHumanSpeechActivity(tailBytes)) {
+                        stuckNoiseBailout = true
+                        ambientRmsFloor = maxOf(ambientRmsFloor, rms * 0.95).coerceIn(55.0, 1800.0)
+                        bandFloorRms = maxOf(bandFloorRms, speechRms * 0.95).coerceIn(28.0, 800.0)
+                    }
                 }
 
                 val isMediaNow = try {
@@ -966,7 +1010,8 @@ class PassiveVoiceCaptureEngine(
                 val maxCapMs = if (isMediaNow) MAX_UTTERANCE_MEDIA_MS else MAX_UTTERANCE_MS
                 val totalMs = (utterancePcm.size() / BYTES_PER_MS).toLong()
                 val silenceMs = now - lastVoiceMs
-                val endDetected = (totalMs >= (MIN_UTTERANCE_MS + 110L) && silenceMs >= END_SILENCE_MS) ||
+                val endDetected = stuckNoiseBailout ||
+                    (totalMs >= (MIN_UTTERANCE_MS + 110L) && silenceMs >= END_SILENCE_MS) ||
                     (voskFinal && totalMs >= 500L && silenceMs >= 200L) ||
                     totalMs >= maxCapMs
 
@@ -980,6 +1025,7 @@ class PassiveVoiceCaptureEngine(
                     utterancePcm.reset()
                     inSpeech = false
                     onsetFrames = 0
+                    continuousActiveMs = 0L
                     val capturedActiveMs = activeSpeechMs
                     activeSpeechMs = 0L
 
@@ -990,26 +1036,30 @@ class PassiveVoiceCaptureEngine(
                         false
                     }
 
-                    val hadMeaningfulSignal = capturedMs >= MIN_UTTERANCE_MS &&
-                        capturedActiveMs >= 135L &&
-                        peakSpeechBandRms >= 135.0
+                    val clipPeakRms = peakRms
+                    val clipPeakBandRms = peakSpeechBandRms
                     peakRms = 0.0
                     peakSpeechBandRms = 0.0
+                    val hadMeaningfulSignal = capturedMs >= MIN_UTTERANCE_MS &&
+                        capturedActiveMs >= 135L &&
+                        clipPeakBandRms >= 105.0 &&
+                        clipPeakRms >= 180.0
                     if (!hadMeaningfulSignal) continue
 
-                    // Pre-dispatch human-voice harmonicity check (~1.5ms): blocks broadband fan/static noise without phrase hardcoding
-                    if (voskText.isBlank()) {
-                        val acCheck = VoiceprintManager.extractAcousticFeatures(rawPcm)
-                        if (acCheck.voicedFrames < 4) {
-                            continue
-                        }
+                    // Pre-dispatch human-voice periodicity check (never bypassed by Vosk noise hallucinations)
+                    if (!forceForwardForChallenge && !VoiceprintManager.hasHumanSpeechActivity(rawPcm)) {
+                        JarvisLogStore.log(
+                            "VOICE_LOCK",
+                            "Ignored non-speech ambient buffer dur=${capturedMs}ms peak=${clipPeakRms.toInt()} band=${clipPeakBandRms.toInt()} vosk='$voskText'"
+                        )
+                        continue
                     }
 
                     // Only re-run slow CPU Vosk pass if Acoustic profile is absent (legacy v1.3.6 enrollment)
                     if (!VoiceprintManager.hasAcousticProfile(appContext) &&
                         (spkVec == null || spkFrames < 50) && capturedActiveMs >= 480L
                     ) {
-                        val (denseText, denseVec, denseFrames) = extractDenseSpkFallback(recognizer, rawPcm, quietSpeechFloorRms)
+                        val (denseText, denseVec, denseFrames) = extractDenseSpkFallback(recognizer, rawPcm, bandFloorRms)
                         if (denseVec != null && denseVec.isNotEmpty() && denseFrames > spkFrames) {
                             spkVec = denseVec
                             spkFrames = denseFrames

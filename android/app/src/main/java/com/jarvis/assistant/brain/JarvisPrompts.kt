@@ -7,13 +7,6 @@ package com.jarvis.assistant.brain
  */
 object JarvisPrompts {
 
-    /**
-     * Clean domain vocabulary hint for Whisper (`language="hi"`).
-     * Intentionally free of meta-labels or colons so Whisper never completes instruction text on silence.
-     */
-    const val WHISPER_VOCAB_PROMPT =
-        "Jarvis, अगली reel चलाओ, लाइक करो, कॉल pick करो, reject करो, WhatsApp मैसेज, YouTube गाना, brightness, volume, flashlight, speaker, lock screen"
-
     const val TOOL_SIGNATURES_COMPACT =
         "lock_screen(), toggle_flashlight(enabled?:boolean), toggle_speakerphone(enabled:boolean), " +
             "media_control(action:\"play_pause\"|\"pause\"|\"play\"|\"next\"|\"previous\"|\"stop\"), " +

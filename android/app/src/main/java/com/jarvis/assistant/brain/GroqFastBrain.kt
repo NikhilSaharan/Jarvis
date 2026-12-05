@@ -18,7 +18,7 @@ import java.util.concurrent.TimeUnit
 
 /**
  * Optional ultra-fast Groq AI pipeline (https://console.groq.com):
- * 1. `whisper-large-v3-turbo` transcribes Hindi/Hinglish/English audio in ~200-350ms (8 hrs audio/day free).
+ * 1. `whisper-large-v3` (primary, full 32-layer Hinglish accuracy) -> `whisper-large-v3-turbo` (fallback), auto language detect.
  * 2. Routes using active Groq models matching project limits:
  *    `qwen/qwen3.8-27b` (reasoning_effort=none) -> `openai/gpt-oss-20b` (low) -> `openai/gpt-oss-120b` -> `allam-2-7b` (7K RPD).
  * Falls back cleanly to GeminiBrain if unconfigured, rate-limited, or errored.
@@ -30,9 +30,11 @@ class GroqFastBrain(
 
     private val client = OkHttpClient.Builder()
         .connectionPool(ConnectionPool(4, 5, TimeUnit.MINUTES))
-        .connectTimeout(4, TimeUnit.SECONDS)
-        .readTimeout(7, TimeUnit.SECONDS)
+        .connectTimeout(5, TimeUnit.SECONDS)
+        .readTimeout(9, TimeUnit.SECONDS)
         .build()
+
+    private val sttModels = listOf("whisper-large-v3", "whisper-large-v3-turbo")
 
     private val gson = Gson()
     private val jsonMediaType = "application/json; charset=utf-8".toMediaType()
@@ -80,71 +82,85 @@ class GroqFastBrain(
         if (!isConfigured() || wavBytes.size <= 44) {
             return@withContext FastTranscription(false, "", 1.0f, -2.0f, 0f, 0L)
         }
-        val t0 = System.currentTimeMillis()
-        try {
-            val fileBody = wavBytes.toRequestBody(wavMediaType)
-            val multipart = MultipartBody.Builder()
-                .setType(MultipartBody.FORM)
-                .addFormDataPart("model", "whisper-large-v3-turbo")
-                .addFormDataPart("language", "hi")
-                .addFormDataPart("file", "cmd.wav", fileBody)
-                .addFormDataPart("response_format", "verbose_json")
-                .addFormDataPart("temperature", "0")
-                .addFormDataPart("prompt", JarvisPrompts.WHISPER_VOCAB_PROMPT)
-                .build()
+        val fileBody = wavBytes.toRequestBody(wavMediaType)
+        for (sttModel in sttModels) {
+            val t0 = System.currentTimeMillis()
+            try {
+                // Omit `language` and `prompt` so Whisper auto-detects Hinglish/English/Hindi cleanly
+                // without biasing English words into Devanagari or echoing prompt tokens on quiet audio.
+                val multipart = MultipartBody.Builder()
+                    .setType(MultipartBody.FORM)
+                    .addFormDataPart("model", sttModel)
+                    .addFormDataPart("file", "cmd.wav", fileBody)
+                    .addFormDataPart("response_format", "verbose_json")
+                    .addFormDataPart("temperature", "0")
+                    .build()
 
-            val req = Request.Builder()
-                .url("https://api.groq.com/openai/v1/audio/transcriptions")
-                .header("Authorization", "Bearer $apiKey")
-                .post(multipart)
-                .build()
+                val req = Request.Builder()
+                    .url("https://api.groq.com/openai/v1/audio/transcriptions")
+                    .header("Authorization", "Bearer $apiKey")
+                    .post(multipart)
+                    .build()
 
-            client.newCall(req).execute().use { res ->
-                val elapsed = System.currentTimeMillis() - t0
-                val body = res.body?.string() ?: ""
-                if (!res.isSuccessful) {
-                    JarvisLogStore.log("GROQ_ERR", "Whisper HTTP ${res.code} (${elapsed}ms)")
-                    return@withContext FastTranscription(false, "", 1.0f, -2.0f, 0f, elapsed)
-                }
-                val obj = gson.fromJson(body, JsonObject::class.java)
-                val text = obj.get("text")?.takeIf { !it.isJsonNull && it.isJsonPrimitive }?.asString?.trim().orEmpty()
-                val segs = obj.getAsJsonArray("segments")
-                var worstNoSpeech = 0f
-                var minAvgLogProb = 0f
-                var maxCompRatio = 0f
-                if (segs != null && segs.size() > 0) {
-                    minAvgLogProb = Float.MAX_VALUE
-                    for (i in 0 until segs.size()) {
-                        val seg = segs.get(i)?.asJsonObject ?: continue
-                        val ns = seg.get("no_speech_prob")?.takeIf { !it.isJsonNull && it.isJsonPrimitive }?.asFloat ?: 0f
-                        val lp = seg.get("avg_logprob")?.takeIf { !it.isJsonNull && it.isJsonPrimitive }?.asFloat ?: -0.2f
-                        val cr = seg.get("compression_ratio")?.takeIf { !it.isJsonNull && it.isJsonPrimitive }?.asFloat ?: 1.0f
-                        if (ns > worstNoSpeech) worstNoSpeech = ns
-                        if (lp < minAvgLogProb) minAvgLogProb = lp
-                        if (cr > maxCompRatio) maxCompRatio = cr
+                val result = client.newCall(req).execute().use { res ->
+                    val elapsed = System.currentTimeMillis() - t0
+                    val body = res.body?.string() ?: ""
+                    if (!res.isSuccessful) {
+                        JarvisLogStore.log("GROQ_ERR", "Whisper ($sttModel) HTTP ${res.code} (${elapsed}ms)")
+                        return@use null
                     }
-                    if (minAvgLogProb == Float.MAX_VALUE) minAvgLogProb = 0f
+                    val obj = gson.fromJson(body, JsonObject::class.java)
+                    val text = obj.get("text")?.takeIf { !it.isJsonNull && it.isJsonPrimitive }?.asString?.trim().orEmpty()
+                    val segs = obj.getAsJsonArray("segments")
+                    var worstNoSpeech = 0f
+                    var minAvgLogProb = 0f
+                    var maxCompRatio = 0f
+                    if (segs != null && segs.size() > 0) {
+                        minAvgLogProb = Float.MAX_VALUE
+                        for (i in 0 until segs.size()) {
+                            val seg = segs.get(i)?.asJsonObject ?: continue
+                            val ns = seg.get("no_speech_prob")?.takeIf { !it.isJsonNull && it.isJsonPrimitive }?.asFloat ?: 0f
+                            val lp = seg.get("avg_logprob")?.takeIf { !it.isJsonNull && it.isJsonPrimitive }?.asFloat ?: -0.2f
+                            val cr = seg.get("compression_ratio")?.takeIf { !it.isJsonNull && it.isJsonPrimitive }?.asFloat ?: 1.0f
+                            if (ns > worstNoSpeech) worstNoSpeech = ns
+                            if (lp < minAvgLogProb) minAvgLogProb = lp
+                            if (cr > maxCompRatio) maxCompRatio = cr
+                        }
+                        if (minAvgLogProb == Float.MAX_VALUE) minAvgLogProb = 0f
+                    }
+                    FastTranscription(true, text, worstNoSpeech, minAvgLogProb, maxCompRatio, elapsed)
                 }
-                FastTranscription(true, text, worstNoSpeech, minAvgLogProb, maxCompRatio, elapsed)
+                if (result != null) return@withContext result
+            } catch (e: Exception) {
+                val elapsed = System.currentTimeMillis() - t0
+                JarvisLogStore.log("GROQ_ERR", "Whisper ($sttModel) exc (${elapsed}ms): ${e.message}")
             }
-        } catch (e: Exception) {
-            val elapsed = System.currentTimeMillis() - t0
-            JarvisLogStore.log("GROQ_ERR", "Whisper exc: ${e.message}")
-            FastTranscription(false, "", 1.0f, -2.0f, 0f, elapsed)
         }
+        FastTranscription(false, "", 1.0f, -2.0f, 0f, 0L)
     }
 
     private fun hasInvalidSignalConfidence(
         cleanText: String,
         stt: FastTranscription
     ): Boolean {
-        val lettersOnly = cleanText.replace(Regex("[\\s\\p{Punct}]+"), "")
-        if (lettersOnly.length < 2) return true
+        if (cleanText.count { it.isLetterOrDigit() } < 2) return true
+        // Structural decoder-leak & script-bleed checks (no hardcoded phrase lists)
+        if (cleanText.contains("<|")) return true
+        if (FOREIGN_HALLUCINATION_SCRIPT_REGEX.containsMatchIn(cleanText)) return true
+        val tokens = cleanText.lowercase().split(Regex("[\\s,।.!?]+")).filter { it.isNotBlank() }
+        if (tokens.size >= 4 && tokens.distinct().size == 1) return true
+
         if (stt.noSpeechProb > 0.60f) return true
         if (stt.avgLogProb < -0.78f) return true
         if (stt.noSpeechProb > 0.35f && stt.avgLogProb < -0.52f) return true
         if (stt.compressionRatio > 2.20f) return true
         return false
+    }
+
+    companion object {
+        // Cyrillic, Arabic/Urdu, Japanese Kana, CJK Ideographs, Korean Hangul (Whisper noise-hallucination scripts)
+        private val FOREIGN_HALLUCINATION_SCRIPT_REGEX =
+            Regex("[\\u0400-\\u04FF\\u0600-\\u06FF\\u3040-\\u30FF\\u4E00-\\u9FFF\\uAC00-\\uD7AF]")
     }
 
     private fun compactScreenSummary(raw: String): String {
