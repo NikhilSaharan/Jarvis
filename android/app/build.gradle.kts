@@ -46,8 +46,8 @@ android {
         applicationId = "com.jarvis.assistant"
         minSdk = 26
         targetSdk = 34
-        versionCode = 32
-        versionName = "1.3.9"
+        versionCode = 33
+        versionName = "1.4.0"
 
         ndk {
             abiFilters += listOf("armeabi-v7a", "arm64-v8a", "x86_64")
@@ -107,9 +107,16 @@ android {
         abortOnError = false
         checkReleaseBuilds = false
     }
+
+    packaging {
+        jniLibs {
+            pickFirsts += listOf("lib/**/libc++_shared.so")
+        }
+    }
 }
 
 dependencies {
+    implementation(fileTree(mapOf("dir" to "libs", "include" to listOf("*.aar"))))
     implementation("androidx.core:core-ktx:1.12.0")
     implementation("androidx.appcompat:appcompat:1.6.1")
     implementation("com.google.android.material:material:1.11.0")

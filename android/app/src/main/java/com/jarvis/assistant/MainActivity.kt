@@ -13,6 +13,7 @@ import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.ColorDrawable
 import android.graphics.drawable.GradientDrawable
+import android.media.AudioManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -47,7 +48,9 @@ import com.jarvis.assistant.security.BankingProtectionManager
 import com.jarvis.assistant.security.PatternLockPadView
 import com.jarvis.assistant.update.AppUpdateManager
 import com.jarvis.assistant.voice.AlwaysOnVoiceService
+import com.jarvis.assistant.voice.HeadsetMicRouter
 import com.jarvis.assistant.voice.PassiveVoiceCaptureEngine
+import com.jarvis.assistant.voice.SherpaOnnxAudioEngine
 import com.jarvis.assistant.voice.SpeakerHelper
 import com.jarvis.assistant.voice.VoiceprintManager
 import kotlinx.coroutines.CoroutineScope
@@ -977,6 +980,10 @@ class MainActivity : AppCompatActivity() {
         val enrolled = VoiceprintManager.isEnrolled(this)
         val isEnabled = VoiceprintManager.isLockEnabledPref(this)
         val curSensitivity = VoiceprintManager.getSensitivity(this)
+        val curEarbudMode = VoiceprintManager.getEarbudMicMode(this)
+        val curWakeOnly = VoiceprintManager.isWakeWordOnly(this)
+        val audioMgr = getSystemService(Context.AUDIO_SERVICE) as AudioManager
+        val activeRouteLabel = HeadsetMicRouter.describeActiveRoute(this, audioMgr, try { audioMgr.isMusicActive } catch (_: Exception) { false })
 
         val darkBg = Color.parseColor("#0A0E17")
         val cyan = Color.parseColor("#00E5FF")
@@ -984,25 +991,96 @@ class MainActivity : AppCompatActivity() {
         val gold = Color.parseColor("#FFD700")
         val cyanTint = ColorStateList.valueOf(cyan)
 
+        val scrollView = ScrollView(this).apply {
+            setBackgroundColor(darkBg)
+        }
         val layout = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setBackgroundColor(darkBg)
-            setPadding(48, 36, 48, 24)
+            val padH = (18 * resources.displayMetrics.density).toInt()
+            val padV = (14 * resources.displayMetrics.density).toInt()
+            setPadding(padH, padV, padH, padV)
         }
+        scrollView.addView(layout)
 
         layout.addView(TextView(this).apply {
-            text = "🎙️ Personal Voice Lock (Sirf Meri Awaaz)"
+            text = "🎙️ Neural Voice Shield & Earbud Mic"
             setTypeface(null, Typeface.BOLD)
             setTextColor(cyan)
             textSize = 17f
         })
 
+        val neuralEngines = listOfNotNull(
+            if (SherpaOnnxAudioEngine.hasDenoiser()) "GTCRN" else null,
+            if (SherpaOnnxAudioEngine.hasSileroVad()) "SileroVAD" else null,
+            if (SherpaOnnxAudioEngine.hasKeywordSpotter()) "KWS" else null,
+            if (SherpaOnnxAudioEngine.hasNeuralSpeaker()) "3D-Speaker" else null
+        ).joinToString(" + ").ifEmpty { "DSP Fallback" }
+
         layout.addView(TextView(this).apply {
-            text = "Status: ${VoiceprintManager.getStatusSummary(this@MainActivity)}\n" +
-                "Voice Lock ON hone par Jarvis offline aapki voiceprint match karega — Hotstar, Reels, aur doosre logon ki aawaz ignore hogi."
+            text = "Voice Lock: ${VoiceprintManager.getStatusSummary(this@MainActivity)}\n" +
+                "Active Mic: $activeRouteLabel\n" +
+                "Offline Neural: $neuralEngines\n\n" +
+                "GTCRN denoiser traffic/crowd shor clean karta hai aur Earbud routing aapke Bluetooth earbuds ke close mic se sunta hai."
             setTextColor(secondary)
-            textSize = 12.5f
-            setPadding(0, 12, 0, 20)
+            textSize = 12f
+            setPadding(0, 10, 0, 16)
+        })
+
+        val cbWakeWord = CheckBox(this).apply {
+            text = "🗣️ Sirf 'Jarvis' Wake-Word Par Sune (Traffic / Crowd Shield • +12s follow-up)"
+            isChecked = curWakeOnly
+            setTextColor(Color.WHITE)
+            buttonTintList = cyanTint
+            setPadding(4, 8, 4, 14)
+        }
+        layout.addView(cbWakeWord)
+
+        layout.addView(TextView(this).apply {
+            text = "🎧 Earbuds / Headset Mic Mode:"
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(gold)
+            textSize = 13f
+            setPadding(0, 4, 0, 6)
+        })
+
+        val rbEarbudGroup = RadioGroup(this).apply {
+            orientation = RadioGroup.VERTICAL
+        }
+        val rbBtSmart = RadioButton(this).apply {
+            text = VoiceprintManager.EarbudMicMode.SMART_AUTO.label
+            setTextColor(Color.WHITE)
+            buttonTintList = cyanTint
+            id = View.generateViewId()
+        }
+        val rbBtAlways = RadioButton(this).apply {
+            text = VoiceprintManager.EarbudMicMode.ALWAYS_BT_SCO.label
+            setTextColor(Color.WHITE)
+            buttonTintList = cyanTint
+            id = View.generateViewId()
+        }
+        val rbPhoneOnly = RadioButton(this).apply {
+            text = VoiceprintManager.EarbudMicMode.PHONE_MIC_ONLY.label
+            setTextColor(Color.WHITE)
+            buttonTintList = cyanTint
+            id = View.generateViewId()
+        }
+        rbEarbudGroup.addView(rbBtSmart)
+        rbEarbudGroup.addView(rbBtAlways)
+        rbEarbudGroup.addView(rbPhoneOnly)
+        when (curEarbudMode) {
+            VoiceprintManager.EarbudMicMode.SMART_AUTO -> rbBtSmart.isChecked = true
+            VoiceprintManager.EarbudMicMode.ALWAYS_BT_SCO -> rbBtAlways.isChecked = true
+            VoiceprintManager.EarbudMicMode.PHONE_MIC_ONLY -> rbPhoneOnly.isChecked = true
+        }
+        layout.addView(rbEarbudGroup)
+
+        layout.addView(TextView(this).apply {
+            text = "🛡️ Voice Lock Sensitivity:"
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(cyan)
+            textSize = 13f
+            setPadding(0, 14, 0, 6)
         })
 
         val rbGroup = RadioGroup(this).apply {
@@ -1042,7 +1120,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         val dialog = AlertDialog.Builder(this)
-            .setView(layout)
+            .setView(scrollView)
             .create()
 
         val btnTrain = Button(this).apply {
@@ -1092,8 +1170,22 @@ class MainActivity : AppCompatActivity() {
                     rbStrict.id -> VoiceprintManager.Sensitivity.STRICT
                     else -> VoiceprintManager.Sensitivity.BALANCED
                 }
+                val chosenEarbud = when (rbEarbudGroup.checkedRadioButtonId) {
+                    rbBtAlways.id -> VoiceprintManager.EarbudMicMode.ALWAYS_BT_SCO
+                    rbPhoneOnly.id -> VoiceprintManager.EarbudMicMode.PHONE_MIC_ONLY
+                    else -> VoiceprintManager.EarbudMicMode.SMART_AUTO
+                }
                 VoiceprintManager.setSensitivity(this@MainActivity, chosen)
+                VoiceprintManager.setEarbudMicMode(this@MainActivity, chosenEarbud)
+                VoiceprintManager.setWakeWordOnly(this@MainActivity, cbWakeWord.isChecked)
                 updateVoiceLockButtonUi()
+                val routeSummary = chosenEarbud.label.substringBefore(" (")
+                val wakeSummary = if (cbWakeWord.isChecked) " • Wake-Word ON" else ""
+                Toast.makeText(
+                    this@MainActivity,
+                    "Saved ($routeSummary$wakeSummary)",
+                    Toast.LENGTH_SHORT
+                ).show()
                 dialog.dismiss()
             }
         }
@@ -1511,6 +1603,9 @@ class MainActivity : AppCompatActivity() {
         )
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             permissions.add(Manifest.permission.ANSWER_PHONE_CALLS)
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            permissions.add(Manifest.permission.BLUETOOTH_CONNECT)
         }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             permissions.add(Manifest.permission.POST_NOTIFICATIONS)

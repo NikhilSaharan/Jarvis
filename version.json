@@ -1,6 +1,6 @@
 {
-  "versionCode": 32,
-  "versionName": "1.3.9",
+  "versionCode": 33,
+  "versionName": "1.4.0",
   "apkUrl": "https://github.com/NikhilSaharan/Jarvis/releases/download/latest/app-debug.apk",
-  "changelog": "4-tap voice bandpass VAD with uncapped adaptive floors & stuck-noise bailout (fixes 5504ms missed-voice lockup), pitch-periodicity gate + safe soft-voice gain, whisper-large-v3 Hinglish auto-detect (fixes prompt/Hi bias & <|hi|> hallucinations), plus dynamic brightness, flashlight/speakerphone, incoming call, fast WhatsApp & YouTube fixes."
+  "changelog": "Full 100% Free On-Device Sherpa-ONNX Neural Audio Pipeline (GTCRN Denoiser + Silero VAD + Zipformer 'Jarvis' KWS Wake-Word + 3D-Speaker CAM++ Voice Lock) + Smart Bluetooth Earbuds / BLE Headset / Wired Mic Routing + Raw UNPROCESSED Whisper-Preserving Capture + Background Chatter Filtering (No External Accounts or Extra API Keys Needed)."
 }

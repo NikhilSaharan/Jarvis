@@ -518,6 +518,7 @@ class AlwaysOnVoiceService : Service() {
             ) { checkRes ->
                 if (checkRes.matched && held != null) {
                     VoiceprintManager.learnOwnerAcousticSample(this, captured.rawPcm)
+                    VoiceprintManager.learnOwnerNeuralSample(this, captured.rawPcm)
                     JarvisLogStore.log("VOICE_LOCK", "Secret code VERIFIED ('${checkRes.heardText}')! Running held command: '$heldTranscript'")
                     updateNotificationText("Verified! Execute kar raha hoon...")
                     commandExecutor.executePreParsedDecision(held, heldTranscript, sourceTag = "USER_VOICE") {
@@ -539,8 +540,13 @@ class AlwaysOnVoiceService : Service() {
         when (captured.verification.tier) {
             VoiceprintManager.MatchTier.TRUSTED -> {
                 val speakerVerified = VoiceprintManager.isLockActive(this) && captured.verification.allowed
-                if (speakerVerified && !VoiceprintManager.hasAcousticProfile(this)) {
-                    VoiceprintManager.learnOwnerAcousticSample(this, captured.rawPcm)
+                if (speakerVerified) {
+                    if (!VoiceprintManager.hasAcousticProfile(this)) {
+                        VoiceprintManager.learnOwnerAcousticSample(this, captured.rawPcm)
+                    }
+                    if (!VoiceprintManager.hasNeuralProfile(this)) {
+                        VoiceprintManager.learnOwnerNeuralSample(this, captured.rawPcm)
+                    }
                 }
                 commandExecutor.executeAudioCommand(
                     wavBytes = captured.wavBytes,

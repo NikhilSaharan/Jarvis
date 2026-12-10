@@ -34,6 +34,43 @@ jobs:
         with:
           gradle-version: '8.4'
 
+      - name: Cache Sherpa-ONNX AAR & Neural Audio Models
+        id: cache-sherpa
+        uses: actions/cache@v4
+        with:
+          path: |
+            android/app/libs/sherpa-onnx.aar
+            android/app/src/main/assets/sherpa
+          key: sherpa-v2.0.4-gtcrn-silero-kws-v1
+
+      - name: Fetch Sherpa-ONNX AAR & Bundled Neural Models
+        if: steps.cache-sherpa.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p android/app/libs android/app/src/main/assets/sherpa/kws
+          curl -fSL "https://github.com/k2-fsa/sherpa-onnx/releases/download/v2.0.4/sherpa-onnx-static-link-onnxruntime-2.0.4.aar" -o android/app/libs/sherpa-onnx.aar
+          curl -fSL "https://github.com/k2-fsa/sherpa-onnx/releases/download/speech-enhancement-models/gtcrn_simple.onnx" -o android/app/src/main/assets/sherpa/gtcrn_simple.onnx
+          curl -fSL "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/silero_vad.onnx" -o android/app/src/main/assets/sherpa/silero_vad.onnx
+          curl -fSL "https://github.com/k2-fsa/sherpa-onnx/releases/download/kws-models/sherpa-onnx-kws-zipformer-gigaspeech-3.3M-2024-01-01-mobile.tar.bz2" -o /tmp/kws.tar.bz2
+          tar -xjf /tmp/kws.tar.bz2 -C android/app/src/main/assets/sherpa/kws --strip-components=1
+          rm -f /tmp/kws.tar.bz2
+          (
+            cd android/app/src/main/assets/sherpa/kws
+            for part in encoder decoder joiner; do
+              f=$(ls ${part}*.int8.onnx 2>/dev/null | head -n1 || true)
+              if [ -z "$f" ]; then f=$(ls ${part}*.onnx 2>/dev/null | head -n1 || true); fi
+              if [ -n "$f" ] && [ "$f" != "${part}.onnx" ]; then mv "$f" "${part}.onnx"; fi
+              for extra in ${part}-*.onnx; do
+                [ -e "$extra" ] && [ "$extra" != "${part}.onnx" ] && rm -f "$extra"
+              done
+            done
+            python3 -m pip install --quiet sherpa-onnx sentencepiece
+            printf "JARVIS :1.6 #0.25 @JARVIS\nHEY JARVIS :1.4 #0.22 @HEY_JARVIS\n" > /tmp/keywords_raw.txt
+            sherpa-onnx-cli text2token --tokens tokens.txt --tokens-type bpe --bpe-model bpe.model /tmp/keywords_raw.txt keywords.txt
+            rm -f /tmp/keywords_raw.txt bpe.model
+            cat keywords.txt
+          )
+          ls -lh android/app/libs/sherpa-onnx.aar android/app/src/main/assets/sherpa/
+
       - name: Build Debug APK
         working-directory: ./android
         env:
