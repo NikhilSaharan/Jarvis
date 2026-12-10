@@ -63,7 +63,7 @@ jobs:
                 [ -e "$extra" ] && [ "$extra" != "${part}.onnx" ] && rm -f "$extra"
               done
             done
-            python3 -m pip install --quiet sherpa-onnx sentencepiece
+            python3 -m pip install --quiet sherpa-onnx sentencepiece pypinyin
             printf "JARVIS :1.6 #0.25 @JARVIS\nHEY JARVIS :1.4 #0.22 @HEY_JARVIS\n" > /tmp/keywords_raw.txt
             sherpa-onnx-cli text2token --tokens tokens.txt --tokens-type bpe --bpe-model bpe.model /tmp/keywords_raw.txt keywords.txt
             rm -f /tmp/keywords_raw.txt bpe.model
