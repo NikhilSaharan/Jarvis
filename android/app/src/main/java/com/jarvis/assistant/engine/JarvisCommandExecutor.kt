@@ -3,6 +3,7 @@ package com.jarvis.assistant.engine
 import android.content.Context
 import android.media.AudioManager
 import com.jarvis.assistant.BuildConfig
+import com.jarvis.assistant.security.SecurePrefs
 import com.jarvis.assistant.JarvisAccessibilityService
 import com.jarvis.assistant.brain.GeminiBrain
 import com.jarvis.assistant.brain.GroqFastBrain
@@ -48,37 +49,21 @@ class JarvisCommandExecutor(
         private set
 
     private fun createBrain(): GeminiBrain {
-        val defaultKey = BuildConfig.GEMINI_API_KEY
-        val prefs = appContext.getSharedPreferences("jarvis_config", Context.MODE_PRIVATE)
-        val storedKey = prefs.getString("gemini_api_key", "")
-        val apiKey = if (storedKey.isNullOrBlank() || storedKey.startsWith("AIzaSy")) {
-            if (defaultKey.isNotBlank()) {
-                prefs.edit().putString("gemini_api_key", defaultKey).apply()
-                defaultKey
-            } else {
-                ""
-            }
-        } else {
-            storedKey
-        }
+        SecurePrefs.migrateStringKeyFromPlaintext(appContext, "jarvis_config", "jarvis_config", "gemini_api_key")
+        val prefs = SecurePrefs.getPrefs(appContext, "jarvis_config")
+        val apiKey = prefs.getString("gemini_api_key", "")?.trim().orEmpty()
         return GeminiBrain(apiKey, memoryManager)
     }
 
     private fun createGroqBrain(): GroqFastBrain {
-        val defaultGroq = BuildConfig.GROQ_API_KEY
-        val prefs = appContext.getSharedPreferences("jarvis_config", Context.MODE_PRIVATE)
+        SecurePrefs.migrateStringKeyFromPlaintext(appContext, "jarvis_config", "jarvis_config", "groq_api_key")
+        val prefs = SecurePrefs.getPrefs(appContext, "jarvis_config")
         val storedKey = prefs.getString("groq_api_key", "")?.trim().orEmpty()
-        val effective = if (storedKey.isBlank() && defaultGroq.isNotBlank()) {
-            prefs.edit().putString("groq_api_key", defaultGroq).apply()
-            defaultGroq
-        } else {
-            storedKey
-        }
-        return GroqFastBrain(effective, memoryManager)
+        return GroqFastBrain(storedKey, memoryManager)
     }
 
     fun reloadApiKey(customKey: String? = null, customGroqKey: String? = null) {
-        val prefs = appContext.getSharedPreferences("jarvis_config", Context.MODE_PRIVATE)
+        val prefs = SecurePrefs.getPrefs(appContext, "jarvis_config")
         val ed = prefs.edit()
         if (customKey != null) {
             ed.putString("gemini_api_key", customKey.trim())
@@ -317,7 +302,40 @@ class JarvisCommandExecutor(
         speakSafely(text)
     }
 
+    private data class PendingConfirmation(
+        val tool: String,
+        val args: Map<String, Any>,
+        val expiresAtMs: Long
+    )
+
+    @Volatile
+    private var pendingConfirmation: PendingConfirmation? = null
+
+    private fun isBankingOrPaymentContext(args: Map<String, Any>): Boolean {
+        val hay = args.values.joinToString(" ").lowercase()
+        return BANKING_KEYWORDS.any { hay.contains(it) }
+    }
+
     private fun dispatchDecision(decision: com.jarvis.assistant.brain.ActionDecision) {
+        val rawHeard = (decision.transcript ?: "").trim().lowercase()
+        val pending = pendingConfirmation
+        if (pending != null && System.currentTimeMillis() <= pending.expiresAtMs && rawHeard.isNotBlank()) {
+            val cleanReply = rawHeard.replace(Regex("[.!?।,]+$"), "").trim()
+            if (cleanReply in CONFIRM_YES_WORDS) {
+                pendingConfirmation = null
+                executeSingleTool(pending.tool, pending.args + ("confirmed" to true), alreadySpoken = false)
+                return
+            }
+            if (cleanReply in CONFIRM_NO_WORDS) {
+                pendingConfirmation = null
+                speakSafely("Theek hai Sir, cancel kar diya.")
+                return
+            }
+        }
+        if (pending != null && System.currentTimeMillis() > pending.expiresAtMs) {
+            pendingConfirmation = null
+        }
+
         val tool = decision.toolName?.takeIf { it.isNotBlank() && it != "null" }
         val args = decision.toolArgs ?: emptyMap()
         val speech = decision.speech?.takeIf { it.isNotBlank() && it != "null" }
@@ -343,10 +361,24 @@ class JarvisCommandExecutor(
         if (summary.isNotBlank()) {
             speakerHelper.speak("Sir, aapka scheduled task: $summary")
         }
-        executeSingleTool(action, args, alreadySpoken = false)
+        executeSingleTool(action, args + ("confirmed" to true), alreadySpoken = false)
     }
 
     fun executeSingleTool(tool: String, args: Map<String, Any>, alreadySpoken: Boolean = false) {
+        if (tool !in ALLOWED_TOOLS) {
+            JarvisLogStore.log("TOOL_BLOCKED", "Rejected unknown tool '$tool'")
+            return
+        }
+        val requiresConfirmation = tool in HIGH_IMPACT_TOOLS ||
+            (tool in setOf("open_app", "universal_app_action", "tap_tag", "type_tag") && isBankingOrPaymentContext(args))
+        if (requiresConfirmation && args["confirmed"] != true) {
+            val targetLabel = (args["recipient"] ?: args["app_name"] ?: args["person"] ?: tool).toString()
+            pendingConfirmation = PendingConfirmation(tool, args, System.currentTimeMillis() + 22_000L)
+            JarvisLogStore.log("TOOL_CONFIRM", "Awaiting confirmation for $tool($targetLabel)")
+            speakSafely("Sir, confirm karein: kya main $tool ($targetLabel) chala doon? 'Haan' ya 'Cancel' bolein.")
+            return
+        }
+
         JarvisLogStore.log("TOOL_DISPATCH", "Executing Tool: $tool($args)...")
 
         when (tool) {
@@ -648,5 +680,28 @@ class JarvisCommandExecutor(
                 AutoUnlockManager.unlockAppLockIfPresent(appContext, geminiBrain)
             }
         }
+    }
+
+    companion object {
+        private val ALLOWED_TOOLS = setOf(
+            "schedule_action", "manage_vip", "lock_screen", "toggle_flashlight",
+            "toggle_speakerphone", "media_control", "volume_control", "answer_call",
+            "end_call", "close_app", "set_dnd", "set_brightness", "make_phone_call",
+            "send_sms", "send_whatsapp_message", "whatsapp_read_messages", "whatsapp_call",
+            "instagram_send_message", "instagram_read_last_message", "instagram_watch_story",
+            "instagram_follow_account", "instagram_play_chat_reels", "instagram_play_reels",
+            "play_youtube", "open_app", "universal_app_action", "tap_tag", "type_tag",
+            "scroll_screen", "go_back", "go_home", "set_alarm", "set_timer"
+        )
+        private val HIGH_IMPACT_TOOLS = setOf(
+            "send_sms", "make_phone_call", "whatsapp_call",
+            "send_whatsapp_message", "instagram_send_message", "close_app"
+        )
+        private val BANKING_KEYWORDS = listOf(
+            "paytm", "phonepe", "gpay", "google pay", "tez", "bhim", "upi",
+            "bank", "sbi", "hdfc", "icici", "axis", "kotak", "cred", "yono"
+        )
+        private val CONFIRM_YES_WORDS = setOf("haan", "ha", "yes", "confirm", "kar do", "ok", "theek hai")
+        private val CONFIRM_NO_WORDS = setOf("nahi", "na", "no", "cancel", "mat karo", "chhodo", "stop")
     }
 }

@@ -3,14 +3,64 @@ Native Windows Control & Automation Engine for J.A.R.V.I.S.
 Provides direct hardware, audio, process, and system automation on Windows 10/11.
 """
 import os
-import sys
+import re
+import shutil
 import time
 import subprocess
 import ctypes
+import urllib.parse
+import webbrowser
 import psutil
 import win32gui
 import win32process
 from pycaw.pycaw import AudioUtilities
+
+ALLOWED_PROTOCOL_LAUNCHERS = {
+    "teams": "msteams:",
+    "msteams": "msteams:",
+    "msteams:": "msteams:",
+    "whatsapp": "whatsapp:",
+    "whatsapp:": "whatsapp:",
+    "spotify": "spotify:",
+    "spotify:": "spotify:",
+    "settings": "ms-settings:",
+    "ms-settings:": "ms-settings:",
+}
+_SHELL_META_RE = re.compile(r'[&|;<>`$"\\\'\r\n]')
+
+
+def safe_open_url(url: str) -> bool:
+    """Opens an http/https URL safely in the default browser without shell execution."""
+    clean = (url or "").strip()
+    parsed = urllib.parse.urlparse(clean)
+    if parsed.scheme.lower() not in ("http", "https") or not parsed.netloc:
+        return False
+    return bool(webbrowser.open(clean))
+
+
+def safe_launch_target(target: str) -> bool:
+    """Safely launches an app, executable, or allowlisted protocol URI without shell=True."""
+    raw = (target or "").strip()
+    if not raw or _SHELL_META_RE.search(raw):
+        return False
+
+    lower = raw.lower()
+    if lower in ALLOWED_PROTOCOL_LAUNCHERS:
+        os.startfile(ALLOWED_PROTOCOL_LAUNCHERS[lower])
+        return True
+
+    mapped = COMMON_APP_MAP.get(lower, raw)
+    if _SHELL_META_RE.search(mapped):
+        return False
+
+    resolved = shutil.which(mapped)
+    if resolved:
+        subprocess.Popen([resolved])
+        return True
+    if os.path.exists(mapped):
+        os.startfile(mapped)
+        return True
+    return False
 
 # Known Windows app aliases for easy launching
 COMMON_APP_MAP = {
@@ -104,17 +154,16 @@ class WindowsController:
 
     def launch_application(self, app_name: str) -> dict:
         """
-        Launches an application by name, alias, or file path.
+        Launches an application by name, alias, or file path safely without shell=True.
         """
-        clean_name = app_name.strip().lower()
-        target_executable = COMMON_APP_MAP.get(clean_name, app_name)
-
         try:
-            # Use Windows start to handle both PATH executables and custom apps
-            proc = subprocess.Popen(
-                f'start "" "{target_executable}"',
-                shell=True
-            )
+            ok = safe_launch_target(app_name)
+            if not ok:
+                return {
+                    "success": False,
+                    "app": app_name,
+                    "message": f"Blocked or could not find application '{app_name}'."
+                }
             return {
                 "success": True,
                 "app": app_name,
@@ -336,10 +385,9 @@ class WindowsController:
             return False
 
     def open_url(self, url: str) -> bool:
-        """Opens a web URL in the default browser."""
+        """Opens an http/https web URL in the default browser without shell=True."""
         try:
-            subprocess.Popen(f'start "" "{url}"', shell=True)
-            return True
+            return safe_open_url(url)
         except Exception as e:
             print(f"[Browser Error] Failed to open URL: {e}")
             return False

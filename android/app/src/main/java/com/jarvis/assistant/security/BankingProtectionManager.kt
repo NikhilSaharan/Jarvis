@@ -26,8 +26,18 @@ object BankingProtectionManager {
         "com.hdfcbank.payzapp",                            // PayZapp
         "com.dreamplug.androidapp",                        // CRED
         "com.mobikwik_new",                                // MobiKwik
-        "com.freecharge.android"                           // Freecharge
+        "com.freecharge.android",                          // Freecharge
+        "com.sbi.lotusintouch",                            // YONO SBI
+        "com.yono.lite",                                   // YONO Lite SBI
+        "com.enstage.wibmo.hdfc",                          // HDFC PayZapp
+        "com.infrasofttech.CentralBank",                   // Cent Mobile
+        "com.bankofbaroda.mconnect",                       // bob World
+        "com.unionbank.ecommerce.mobile.android",          // Vyom
+        "com.fss.pnbpsp"                                   // PNB One
     )
+
+    private const val PREFS_NAME = "jarvis_banking_shield"
+    private const val KEY_EXTRA_PACKAGES = "extra_protected_packages"
 
     @Volatile
     var isShieldActive: Boolean = false
@@ -41,6 +51,17 @@ object BankingProtectionManager {
         if (packageName.isNullOrBlank()) return false
         val clean = packageName.trim().lowercase()
         return PROTECTED_BANKING_PACKAGES.contains(clean)
+    }
+
+    fun isBankingApp(context: Context, packageName: String?): Boolean {
+        if (isBankingApp(packageName)) return true
+        if (packageName.isNullOrBlank()) return false
+        val clean = packageName.trim().lowercase()
+        val extra = context.applicationContext
+            .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getStringSet(KEY_EXTRA_PACKAGES, emptySet())
+            .orEmpty()
+        return extra.any { it.equals(clean, ignoreCase = true) }
     }
 
     fun hasSecureSettingsPermission(context: Context): Boolean {

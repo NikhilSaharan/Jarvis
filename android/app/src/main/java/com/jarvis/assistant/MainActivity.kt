@@ -234,7 +234,9 @@ class MainActivity : AppCompatActivity() {
         }
 
         btnApiKey.setOnClickListener {
-            val prefs = getSharedPreferences("jarvis_config", Context.MODE_PRIVATE)
+            com.jarvis.assistant.security.SecurePrefs.migrateStringKeyFromPlaintext(this, "jarvis_config", "jarvis_config", "gemini_api_key")
+            com.jarvis.assistant.security.SecurePrefs.migrateStringKeyFromPlaintext(this, "jarvis_config", "jarvis_config", "groq_api_key")
+            val prefs = com.jarvis.assistant.security.SecurePrefs.getPrefs(this, "jarvis_config")
             val currentGeminiKey = prefs.getString("gemini_api_key", "") ?: ""
             val currentGroqKey = prefs.getString("groq_api_key", "") ?: ""
 
@@ -1462,7 +1464,7 @@ class MainActivity : AppCompatActivity() {
                                 if (cancelled.get() || isFinishing || isDestroyed) return@verifySecretCodeAudio
                                 if (!checkRes.matched) {
                                     tvStatus.setTextColor(gold)
-                                    tvStatus.text = "Bola gaya code ('${checkRes.heardText}') typed Secret Code ('$typedSecretCode') se match nahi hua! Dobara bolein."
+                                    tvStatus.text = "Bola gaya code typed Secret Code se match nahi hua! Dobara bolein."
                                     btnAction.text = "🔄 Retry Secret Code"
                                     btnAction.isEnabled = true
                                     return@verifySecretCodeAudio
@@ -1578,17 +1580,26 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun sendRemoteLog(logMessage: String) {
-        // Asynchronously post log to computer's local server (10.0.9.197:8000)
+        if (!BuildConfig.DEBUG) return
+        val prefs = com.jarvis.assistant.security.SecurePrefs.getPrefs(this, "jarvis_config")
+        val targetUrl = prefs.getString("remote_log_url", "")?.trim().orEmpty()
+        if (targetUrl.isBlank()) return
+        val isAllowedLoopback = targetUrl.startsWith("http://127.0.0.1") || targetUrl.startsWith("http://localhost")
+        if (!targetUrl.startsWith("https://") && !isAllowedLoopback) return
+        val logToken = prefs.getString("remote_log_token", "")?.trim().orEmpty()
+
         CoroutineScope(Dispatchers.IO).launch {
             try {
                 val mediaType = "text/plain; charset=utf-8".toMediaType()
-                val req = Request.Builder()
-                    .url("http://10.0.9.197:8000/log")
+                val reqBuilder = Request.Builder()
+                    .url(targetUrl)
                     .post(logMessage.toRequestBody(mediaType))
-                    .build()
-                httpClient.newCall(req).execute().close()
+                if (logToken.isNotBlank()) {
+                    reqBuilder.header("Authorization", "Bearer $logToken")
+                }
+                httpClient.newCall(reqBuilder.build()).execute().close()
             } catch (_: Exception) {
-                // Silently ignore if laptop server is not listening
+                // Silently ignore if debug log server is not listening
             }
         }
     }

@@ -142,7 +142,7 @@ class CommunicationsController:
 
         if not win:
             print("[Teams] Launching Microsoft Teams process...")
-            subprocess.Popen("start msteams:", shell=True)
+            os.startfile("msteams:")
             win = self._find_teams_window(max_wait=4.0)
 
         if win:
@@ -166,7 +166,7 @@ class CommunicationsController:
         """
         win = self._find_teams_window(max_wait=0.5)
         if not win:
-            subprocess.Popen("start msteams:", shell=True)
+            os.startfile("msteams:")
             win = self._find_teams_window(max_wait=4.0)
 
         if not win:
@@ -216,7 +216,7 @@ class CommunicationsController:
         """
         win = self._find_teams_window(max_wait=0.5)
         if not win:
-            subprocess.Popen("start msteams:", shell=True)
+            os.startfile("msteams:")
             win = self._find_teams_window(max_wait=4.0)
 
         if not win:

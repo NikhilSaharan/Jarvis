@@ -12,13 +12,15 @@ from os_engine.computer_use import ComputerUseEngine
 
 def normalize_target_time(time_str: str, now: datetime.datetime = None) -> datetime.datetime:
     """
-    Universally normalizes any human time string ('2:40', '14:40', '240', '02:42')
-    to the closest upcoming datetime object, resolving 12h/24h AM/PM ambiguity dynamically.
+    Normalizes a human time string ('2:40', '14:40', '06:00', '240') to the closest upcoming datetime.
+    Explicit 24-hour inputs (hour > 12 or leading zero like '06:00') never flip AM/PM.
     """
     if now is None:
         now = datetime.datetime.now()
 
-    clean_t = str(time_str).strip().replace(":", "").replace(".", "")
+    raw_trimmed = str(time_str).strip()
+    clean_t = raw_trimmed.replace(":", "").replace(".", "")
+    has_leading_zero = raw_trimmed.startswith("0")
     if len(clean_t) == 3:
         clean_t = "0" + clean_t
     if len(clean_t) != 4 or not clean_t.isdigit():
@@ -26,12 +28,18 @@ def normalize_target_time(time_str: str, now: datetime.datetime = None) -> datet
 
     hh = int(clean_t[:2])
     mm = int(clean_t[2:])
+    if hh > 23 or mm > 59:
+        return now + datetime.timedelta(minutes=2)
 
-    cand1 = now.replace(hour=hh % 24, minute=mm, second=0, microsecond=0)
-    cand2 = now.replace(hour=(hh - 12 if hh >= 12 else hh + 12), minute=mm, second=0, microsecond=0)
+    cand1 = now.replace(hour=hh, minute=mm, second=0, microsecond=0)
+    is_explicit_24h = (hh > 12) or (hh == 0) or has_leading_zero
+    raw_candidates = [cand1] if is_explicit_24h else [
+        cand1,
+        now.replace(hour=(hh - 12 if hh >= 12 else hh + 12) % 24, minute=mm, second=0, microsecond=0),
+    ]
 
     candidates = []
-    for c in [cand1, cand2]:
+    for c in raw_candidates:
         diff = (c - now).total_seconds()
         if diff >= -60:
             candidates.append((diff, c))
@@ -40,6 +48,13 @@ def normalize_target_time(time_str: str, now: datetime.datetime = None) -> datet
 
     candidates.sort(key=lambda x: x[0])
     return candidates[0][1]
+
+
+def _safe_int(val, default: int = 0) -> int:
+    try:
+        return int(val)
+    except (TypeError, ValueError):
+        return default
 
 class ToolExecutor:
     def __init__(self, win_ctrl: WindowsController, db: KnowledgeDatabase, state: JarvisState, brain=None, heartbeat=None):
@@ -54,9 +69,47 @@ class ToolExecutor:
     def set_heartbeat(self, heartbeat):
         self.heartbeat = heartbeat
 
+    ALLOWED_TOOLS = {
+        "activate_rest_or_dnd_mode", "schedule_proactive_reminder", "execute_system_action",
+        "universal_communicate", "communicate_teams", "communicate_whatsapp",
+        "inspect_inbox_or_emails", "inspect_screen_or_window_content",
+        "manage_relationship_or_contact", "manage_user_preferences",
+        "answer_directly", "end_rest_or_dnd_mode", "open_or_focus_app",
+        "type_text", "press_key", "click_element", "close_window"
+    }
+    HIGH_IMPACT_TOOLS = {"universal_communicate", "communicate_teams", "communicate_whatsapp"}
+    HIGH_IMPACT_SYSTEM_ACTIONS = {"lock_screen", "close_window"}
+
     def execute_tool(self, tool_call: dict) -> dict:
+        if not isinstance(tool_call, dict):
+            return {"tool_name": "unknown", "success": False, "message": "Invalid tool_call format."}
         name = tool_call.get("name")
-        args = tool_call.get("args", {})
+        args = tool_call.get("args") or {}
+        if not isinstance(args, dict):
+            return {"tool_name": str(name), "success": False, "message": "Invalid tool args."}
+        if name not in self.ALLOWED_TOOLS:
+            return {"tool_name": str(name), "success": False, "message": f"Blocked unknown tool '{name}'."}
+
+        sys_action = str(args.get("action", "")).lower() if name == "execute_system_action" else ""
+        needs_confirm = (name in self.HIGH_IMPACT_TOOLS) or (sys_action in self.HIGH_IMPACT_SYSTEM_ACTIONS)
+        if needs_confirm and not args.get("confirmed"):
+            return {
+                "tool_name": name,
+                "success": False,
+                "confirmation_required": True,
+                "message": f"Confirmation required before executing {name} ({sys_action or args.get('recipient', '')})."
+            }
+
+        try:
+            return self._dispatch_tool(name, args)
+        except Exception as e:
+            return {
+                "tool_name": str(name),
+                "success": False,
+                "message": f"Tool execution error: {e}"
+            }
+
+    def _dispatch_tool(self, name: str, args: dict) -> dict:
         result_message = ""
         success = True
 
@@ -68,7 +121,7 @@ class ToolExecutor:
             now = datetime.datetime.now()
             target_timestamp = None
             if duration:
-                target_dt = now + datetime.timedelta(minutes=int(duration))
+                target_dt = now + datetime.timedelta(minutes=_safe_int(duration, 10))
                 target_timestamp = target_dt.strftime("%Y-%m-%d %H:%M:%S")
                 wake_time = target_dt.strftime("%H:%M")
             elif wake_time:
@@ -78,7 +131,7 @@ class ToolExecutor:
 
             if args.get("block_all_disturbances", True):
                 self.win_ctrl.mute_audio()
-                self.state.activate_rest_mode(target_time_str=wake_time, reason=note)
+                self.state.activate_rest_mode(target_time_str=target_timestamp, reason=note)
             else:
                 self.state.activate_dnd_mode(reason=note)
 
@@ -102,10 +155,10 @@ class ToolExecutor:
 
             now = datetime.datetime.now()
             if delay_sec:
-                target_dt = now + datetime.timedelta(seconds=int(delay_sec))
+                target_dt = now + datetime.timedelta(seconds=_safe_int(delay_sec, 60))
                 target_time = target_dt.strftime("%Y-%m-%d %H:%M:%S")
             elif delay_min:
-                target_dt = now + datetime.timedelta(minutes=int(delay_min))
+                target_dt = now + datetime.timedelta(minutes=_safe_int(delay_min, 1))
                 target_time = target_dt.strftime("%Y-%m-%d %H:%M:%S")
             elif target_time:
                 target_dt = normalize_target_time(target_time, now)
@@ -114,8 +167,7 @@ class ToolExecutor:
                 target_dt = now + datetime.timedelta(minutes=1)
                 target_time = target_dt.strftime("%Y-%m-%d %H:%M:%S")
 
-            is_wake = any(w in str(person).lower() or w in str(speech).lower() for w in ["wake", "uth", "sleep", "so"])
-            action_type = "wake_up" if is_wake else "reminder"
+            action_type = "wake_up" if (args.get("action_type") == "wake_up" or args.get("is_wake_up") is True) else "reminder"
 
             action_id = self.db.add_scheduled_action(
                 target_time=target_time,
@@ -376,10 +428,11 @@ class ToolExecutor:
             import time
             sender = args.get("sender_filter") or args.get("query") or ""
             open_if = args.get("open_if_closed", True)
-            target_app = args.get("target_app_or_url") or "gmail"
+            raw_target = (args.get("target_app_or_url") or "").strip()
+            target_app = raw_target or "https://mail.google.com"
 
             if open_if:
-                self.computer_use.open_or_focus("https://mail.google.com")
+                self.computer_use.open_or_focus(target_app)
                 time.sleep(1.0)
 
             # Universal OS extraction: extracts all visible text/items with ZERO hardcoded keywords

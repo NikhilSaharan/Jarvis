@@ -3,6 +3,7 @@ package com.jarvis.assistant.voice
 import android.content.Context
 import com.google.gson.Gson
 import com.google.gson.reflect.TypeToken
+import com.jarvis.assistant.security.SecurePrefs
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import kotlin.math.PI
@@ -131,7 +132,9 @@ object VoiceprintManager {
             cachedMinF0 = prefs.getFloat(KEY_MIN_F0, 0f)
             cachedMaxF0 = prefs.getFloat(KEY_MAX_F0, 0f)
             cachedSelfFloor = prefs.getFloat(KEY_SELF_FLOOR, 0f)
-            cachedSecretCode = prefs.getString(KEY_SECRET_CODE, "")?.trim().orEmpty()
+            SecurePrefs.migrateStringKeyFromPlaintext(context, PREFS_NAME, "jarvis_secret_vault", KEY_SECRET_CODE)
+            cachedSecretCode = SecurePrefs.getPrefs(context, "jarvis_secret_vault")
+                .getString(KEY_SECRET_CODE, "")?.trim().orEmpty()
 
             val centroidJson = prefs.getString(KEY_CENTROID, null)
             cachedCentroid = if (!centroidJson.isNullOrBlank()) {
@@ -392,8 +395,11 @@ object VoiceprintManager {
                 .putString(KEY_ACOUSTIC_SAMPLES, gson.toJson(normalizedAcSamples))
                 .putString(KEY_NEURAL_CENTROID, neuralCentroid?.let { gson.toJson(it) })
                 .putString(KEY_NEURAL_SAMPLES, gson.toJson(normalizedNeuralSamples))
-                .putString(KEY_SECRET_CODE, cleanSecret)
                 .commit()
+            SecurePrefs.getPrefs(context, "jarvis_secret_vault")
+                .edit()
+                .putString(KEY_SECRET_CODE, cleanSecret)
+                .apply()
         }
         return true
     }
@@ -506,6 +512,10 @@ object VoiceprintManager {
                 .remove(KEY_SAMPLE_COUNT)
                 .remove(KEY_SECRET_CODE)
                 .commit()
+            SecurePrefs.getPrefs(context, "jarvis_secret_vault")
+                .edit()
+                .remove(KEY_SECRET_CODE)
+                .apply()
         }
     }
 

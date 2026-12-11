@@ -67,6 +67,9 @@ class HeartbeatDaemon:
         self._session_start_time: float = time.time()
         self._last_ambient_eval_time: float = 0.0
         self.ambient_eval_interval: float = 300.0  # 5 min cooldown between non-critical tips
+        self.idle_reset_seconds: float = 600.0
+        self._ambient_in_flight: bool = False
+        self._msg_watch_in_flight: bool = False
 
         # Continuous Window & Activity Recorder
         self.activity_buffer: list = []
@@ -132,11 +135,13 @@ class HeartbeatDaemon:
                     self.state.record_guard_event(win_info)
                     print(f"[Detective Mode Alert] Activity detected: '{title}' ({proc})")
 
+                if dur >= self.idle_reset_seconds:
+                    self._session_start_time = now_ts
                 self._last_window_title = title
                 self._last_process_name = proc
                 self._last_window_time = now_ts
-        except Exception:
-            pass
+        except Exception as e:
+            print(f"[Heartbeat] Window tracking notice: {e}")
 
     def get_recent_activities(self, minutes: int = 5) -> list:
         """
@@ -187,15 +192,23 @@ class HeartbeatDaemon:
                 import json
                 try:
                     p = json.loads(proactive_speech)
+                    if self.state.current_state in (SystemState.SLEEPING, SystemState.DND) and not p.get("urgent"):
+                        continue
                     from os_engine.computer_use import ComputerUseEngine
                     cu = ComputerUseEngine()
                     app_name = p.get("app_name", "Teams")
                     contact = p.get("contact_name", "")
                     msg_txt = p.get("message", "")
                     if p.get("action") == "call":
-                        cu.universal_call(app_name, contact, call_type=p.get("call_type", "audio"))
+                        res = cu.universal_call(app_name, contact, call_type=p.get("call_type", "audio"))
                     else:
-                        cu.universal_message(app_name, contact, msg_txt)
+                        res = cu.universal_message(app_name, contact, msg_txt)
+
+                    if not res or not res.get("success"):
+                        err_msg = (res or {}).get("message", "dispatch failed")
+                        print(f"[Heartbeat] Scheduled communication failed ({action_id}): {err_msg}")
+                        self.speaker.speak(f"Sir, {contact} ko {app_name} par bhejne me error aaya: {err_msg}")
+                        continue
 
                     confirm_text = ""
                     if self.brain and hasattr(self.brain, "_generate_dynamic_speech"):
@@ -207,14 +220,14 @@ class HeartbeatDaemon:
                         confirm_text = f"Sir, scheduled time par {contact} ko {app_name} par {p.get('action')} bhej diya hai."
                     print(f"[Heartbeat] Executed scheduled communication: {confirm_text}")
                     self.speaker.speak(confirm_text)
+                    self.db.mark_action_executed(action_id)
+                    self.triggered_actions_count += 1
                 except Exception as e:
                     print(f"[Heartbeat] Error executing scheduled communication: {e}")
-                self.db.mark_action_executed(action_id)
-                self.triggered_actions_count += 1
                 continue
 
-            # 2. Wake Up Alarm / Reminder (Always executed even in Sleep mode)
-            is_wake_reminder = (action_type == "wake_up") or any(k in str(entity).lower() or k in str(proactive_speech).lower() for k in ["wake", "uth", "sleep", "alarm"])
+            # 2. Wake Up Alarm / Reminder (Only explicit wake_up actions)
+            is_wake_reminder = (action_type == "wake_up")
             if is_wake_reminder:
                 print(f"[Heartbeat Trigger] Wake-Up action due ({target_time}): \"{proactive_speech}\"")
                 self.win_ctrl.unmute_audio()
@@ -294,30 +307,56 @@ class HeartbeatDaemon:
             now_time = time.time()
             continuous_mins = int((now_time - self._session_start_time) / 60)
 
-            # Check if evaluation is due (cooldown expired)
-            if now_time - self._last_ambient_eval_time >= self.ambient_eval_interval:
+            # Check if evaluation is due (cooldown expired) — run off-thread so 2s pulse never blocks
+            if not self._ambient_in_flight and (now_time - self._last_ambient_eval_time >= self.ambient_eval_interval):
                 self._last_ambient_eval_time = now_time
-                win_info = self.win_ctrl.get_active_window_info()
-                eval_res = self.brain.evaluate_ambient_activity(
-                    active_window=win_info["title"],
-                    active_process=win_info["process"],
-                    continuous_work_minutes=continuous_mins,
-                    user_state=self.state.current_state.value
-                )
-                if eval_res.get("should_speak"):
-                    proactive_msg = eval_res["speech_text"]
-                    print(f"[Heartbeat Ambient Co-Pilot] {proactive_msg} (Reason: {eval_res.get('reason')})")
-                    self.speaker.speak(proactive_msg)
-                    self.db.log_activity_session(
-                        window_title=win_info["title"],
-                        process_name=win_info["process"],
-                        duration_seconds=int(now_time - self._session_start_time)
-                    )
+                self._ambient_in_flight = True
+                threading.Thread(
+                    target=self._run_ambient_eval_async,
+                    args=(continuous_mins, now_time),
+                    daemon=True,
+                ).start()
 
         # =====================================================================
         # 5. MONITORED COMMUNICATION WATCHER (WHATSAPP, TEAMS, ETC.)
         # =====================================================================
-        self._check_monitored_messages()
+        if getattr(self.state, "active_message_watchers", None) and not self._msg_watch_in_flight:
+            now_ts = time.time()
+            if now_ts - getattr(self, "_last_msg_check_time", 0.0) >= 3.5:
+                self._last_msg_check_time = now_ts
+                self._msg_watch_in_flight = True
+                threading.Thread(target=self._run_message_watcher_async, daemon=True).start()
+
+    def _run_ambient_eval_async(self, continuous_mins: int, now_time: float):
+        try:
+            win_info = self.win_ctrl.get_active_window_info()
+            eval_res = self.brain.evaluate_ambient_activity(
+                active_window=win_info["title"],
+                active_process=win_info["process"],
+                continuous_work_minutes=continuous_mins,
+                user_state=self.state.current_state.value
+            )
+            if eval_res.get("should_speak"):
+                proactive_msg = eval_res["speech_text"]
+                print(f"[Heartbeat Ambient Co-Pilot] {proactive_msg} (Reason: {eval_res.get('reason')})")
+                self.speaker.speak(proactive_msg)
+                self.db.log_activity_session(
+                    window_title=win_info["title"],
+                    process_name=win_info["process"],
+                    duration_seconds=int(now_time - self._session_start_time)
+                )
+        except Exception as e:
+            print(f"[Heartbeat Ambient Warning] {e}")
+        finally:
+            self._ambient_in_flight = False
+
+    def _run_message_watcher_async(self):
+        try:
+            self._check_monitored_messages()
+        except Exception as e:
+            print(f"[Heartbeat Watcher Warning] {e}")
+        finally:
+            self._msg_watch_in_flight = False
 
     def _check_monitored_messages(self):
         """

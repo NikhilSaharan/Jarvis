@@ -90,11 +90,18 @@ object JarvisLogStore {
         listener = cb
     }
 
+    private val SECRET_REDACT_REGEX =
+        Regex("(gsk_[A-Za-z0-9]{10,}|AIza[0-9A-Za-z_-]{20,}|Bearer\\s+[A-Za-z0-9._-]+)")
+
+    private fun redactSensitive(raw: String): String {
+        return raw.trimEnd().replace(SECRET_REDACT_REGEX, "[REDACTED_KEY]")
+    }
+
     fun log(category: String, message: String) {
         val now = Date()
         val stamp = synchronized(timeFmt) { timeFmt.format(now) }
         val dayKey = synchronized(dayFmt) { dayFmt.format(now) }
-        val sanitized = message.trimEnd()
+        val sanitized = redactSensitive(message)
         val formatted = "[$stamp] [$category] $sanitized"
         Log.d("JarvisTrace", formatted)
 

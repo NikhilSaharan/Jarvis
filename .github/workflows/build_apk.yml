@@ -73,10 +73,11 @@ jobs:
 
       - name: Build Debug APK
         working-directory: ./android
-        env:
-          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
-          GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
-        run: gradle assembleDebug --stacktrace --no-daemon --no-build-cache --max-workers=2
+        run: |
+          gradle testDebugUnitTest --no-daemon --max-workers=2
+          gradle assembleDebug --stacktrace --no-daemon --no-build-cache --max-workers=2
+          sha256sum app/build/outputs/apk/debug/app-debug.apk > app/build/outputs/apk/debug/app-debug.apk.sha256
+          cat app/build/outputs/apk/debug/app-debug.apk.sha256
 
       - name: Upload Debug APK Artifact
         uses: actions/upload-artifact@v4

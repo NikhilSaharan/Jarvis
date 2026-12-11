@@ -70,20 +70,9 @@ class FloatingBubbleService : Service() {
             memoryManager = JarvisMemoryManager(this)
             scheduledTaskManager = ScheduledTaskManager(this)
 
-            // User API key configuration from BuildConfig (injected via ENV/Secrets) or SharedPreferences
-            val defaultKey = BuildConfig.GEMINI_API_KEY
-            val prefs = getSharedPreferences("jarvis_config", Context.MODE_PRIVATE)
-            val storedKey = prefs.getString("gemini_api_key", "")
-            val apiKey = if (storedKey.isNullOrBlank() || storedKey.startsWith("AIzaSy")) {
-                if (defaultKey.isNotBlank()) {
-                    prefs.edit().putString("gemini_api_key", defaultKey).apply()
-                    defaultKey
-                } else {
-                    ""
-                }
-            } else {
-                storedKey
-            }
+            com.jarvis.assistant.security.SecurePrefs.migrateStringKeyFromPlaintext(this, "jarvis_config", "jarvis_config", "gemini_api_key")
+            val prefs = com.jarvis.assistant.security.SecurePrefs.getPrefs(this, "jarvis_config")
+            val apiKey = prefs.getString("gemini_api_key", "")?.trim().orEmpty()
             geminiBrain = GeminiBrain(apiKey, memoryManager)
 
             try {

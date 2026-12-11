@@ -54,30 +54,31 @@ android {
         }
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
-
-        val apiKey = getConfigSecret("GEMINI_API_KEY")
-        buildConfigField("String", "GEMINI_API_KEY", "\"$apiKey\"")
-        val groqKey = getConfigSecret("GROQ_API_KEY")
-        buildConfigField("String", "GROQ_API_KEY", "\"$groqKey\"")
     }
 
     signingConfigs {
-        create("release") {
-            storeFile = file("jarvis-release.jks")
-            storePassword = "jarvis12345"
-            keyAlias = "jarvis"
-            keyPassword = "jarvis12345"
-            enableV1Signing = true
-            enableV2Signing = true
-            enableV3Signing = true
-            enableV4Signing = true
+        val ksPath = System.getenv("KEYSTORE_FILE") ?: getConfigSecret("KEYSTORE_FILE")
+        val ksPass = System.getenv("KEYSTORE_PASSWORD") ?: getConfigSecret("KEYSTORE_PASSWORD")
+        val kAlias = System.getenv("KEY_ALIAS") ?: getConfigSecret("KEY_ALIAS")
+        val kPass = System.getenv("KEY_PASSWORD") ?: getConfigSecret("KEY_PASSWORD")
+        if (ksPath.isNotBlank() && ksPass.isNotBlank() && kAlias.isNotBlank() && kPass.isNotBlank() && file(ksPath).exists()) {
+            create("release") {
+                storeFile = file(ksPath)
+                storePassword = ksPass
+                keyAlias = kAlias
+                keyPassword = kPass
+                enableV1Signing = true
+                enableV2Signing = true
+                enableV3Signing = true
+                enableV4Signing = true
+            }
         }
     }
 
     buildTypes {
         release {
             isMinifyEnabled = false
-            signingConfig = signingConfigs.getByName("release")
+            signingConfigs.findByName("release")?.let { signingConfig = it }
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
@@ -85,7 +86,6 @@ android {
         }
         debug {
             isMinifyEnabled = false
-            signingConfig = signingConfigs.getByName("release")
         }
     }
 
@@ -124,6 +124,9 @@ dependencies {
     implementation("androidx.cardview:cardview:1.0.0")
     implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.7.0")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.7.3")
+
+    // Security: EncryptedSharedPreferences backed by Android Keystore
+    implementation("androidx.security:security-crypto:1.1.0-alpha06")
 
     // Networking & JSON for Gemini API and ElevenLabs
     implementation("com.squareup.okhttp3:okhttp:4.12.0")

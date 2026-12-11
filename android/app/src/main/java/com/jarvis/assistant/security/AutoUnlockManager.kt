@@ -25,8 +25,22 @@ object AutoUnlockManager {
     private const val KEY_APP_LOCK_TYPE = "app_lock_type"
     private const val KEY_APP_LOCK_VALUE = "app_lock_value"
 
+    @Volatile
+    private var migrated = false
+
     private fun getPrefs(context: Context): SharedPreferences {
-        return context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        if (!migrated) {
+            synchronized(this) {
+                if (!migrated) {
+                    SecurePrefs.migrateStringKeyFromPlaintext(context, PREFS_NAME, PREFS_NAME, KEY_SCREEN_LOCK_TYPE)
+                    SecurePrefs.migrateStringKeyFromPlaintext(context, PREFS_NAME, PREFS_NAME, KEY_SCREEN_LOCK_VALUE)
+                    SecurePrefs.migrateStringKeyFromPlaintext(context, PREFS_NAME, PREFS_NAME, KEY_APP_LOCK_TYPE)
+                    SecurePrefs.migrateStringKeyFromPlaintext(context, PREFS_NAME, PREFS_NAME, KEY_APP_LOCK_VALUE)
+                    migrated = true
+                }
+            }
+        }
+        return SecurePrefs.getPrefs(context, PREFS_NAME)
     }
 
     fun saveCredentials(

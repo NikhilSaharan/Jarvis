@@ -145,20 +145,10 @@ class ComputerUseEngine:
                     win.SetFocus()
                     return {"success": True, "app": win.Name, "message": f"Activated window '{win.Name}'."}
 
-            # 3. Protocol or Shell launch
-            app_protocols = {
-                "teams": "start msteams:",
-                "msteams": "start msteams:",
-                "whatsapp": "start whatsapp:",
-                "spotify": "start spotify:",
-                "chrome": "start chrome",
-                "edge": "start msedge",
-                "notepad": "notepad",
-                "calc": "calc",
-                "settings": "start ms-settings:"
-            }
-            cmd = app_protocols.get(target_lower, f"start {target}")
-            subprocess.Popen(cmd, shell=True)
+            # 3. Safe protocol or direct executable launch (no shell=True)
+            from os_engine.windows_control import safe_launch_target
+            if not safe_launch_target(target):
+                return {"success": False, "message": f"Rejected unsafe or unknown launch target '{target}'."}
             time.sleep(1.5)
 
             # Re-check and focus
@@ -398,7 +388,7 @@ class ComputerUseEngine:
                         win = w
                         break
                 if not win:
-                    subprocess.Popen("start msteams:", shell=True)
+                    os.startfile("msteams:")
                     time.sleep(2.5)
                     for w in root.GetChildren():
                         if w.ClassName == "TeamsWebView" or "teams" in (w.Name or "").lower():
@@ -652,7 +642,7 @@ class ComputerUseEngine:
                         win = w
                         break
                 if not win:
-                    subprocess.Popen("start msteams:", shell=True)
+                    os.startfile("msteams:")
                     time.sleep(2.5)
                     for w in root.GetChildren():
                         if w.ClassName == "TeamsWebView" or "teams" in (w.Name or "").lower():

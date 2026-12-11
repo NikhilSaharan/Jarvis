@@ -3,16 +3,55 @@ SQLite Database manager for Jarvis.
 Stores scheduled actions, entities, and quarantined alerts.
 """
 import sqlite3
-import os
+import threading
 from pathlib import Path
 
 DB_PATH = Path(__file__).resolve().parent.parent / "data" / "jarvis.db"
+
+
+class _LockedConnection:
+    """Thread-safe wrapper around a shared SQLite connection."""
+
+    def __init__(self, conn: sqlite3.Connection, lock: threading.RLock):
+        self._conn = conn
+        self._lock = lock
+
+    def cursor(self):
+        return self._conn.cursor()
+
+    def execute(self, *args, **kwargs):
+        with self._lock:
+            return self._conn.execute(*args, **kwargs)
+
+    def executescript(self, *args, **kwargs):
+        with self._lock:
+            return self._conn.executescript(*args, **kwargs)
+
+    def commit(self):
+        with self._lock:
+            return self._conn.commit()
+
+    def __enter__(self):
+        self._lock.acquire()
+        self._conn.__enter__()
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        try:
+            return self._conn.__exit__(exc_type, exc_val, exc_tb)
+        finally:
+            self._lock.release()
+
 
 class KnowledgeDatabase:
     def __init__(self, db_path: Path = DB_PATH):
         self.db_path = db_path
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
-        self.conn = sqlite3.connect(str(self.db_path), check_same_thread=False)
+        self._lock = threading.RLock()
+        raw_conn = sqlite3.connect(str(self.db_path), check_same_thread=False)
+        raw_conn.execute("PRAGMA journal_mode=WAL")
+        raw_conn.execute("PRAGMA busy_timeout=5000")
+        self.conn = _LockedConnection(raw_conn, self._lock)
         self._init_tables()
 
     def _init_tables(self):
@@ -105,39 +144,51 @@ class KnowledgeDatabase:
 
     def resolve_entity(self, query: str):
         """
-        Intelligently resolves a person by exact name, alias, partial name, or relationship role
-        (e.g. 'Dhruv', 'manager', 'friend', 'brother', 'papa', 'my colleague').
+        Resolves a person by exact name -> exact alias -> exact relationship -> unambiguous partial name.
+        Returns None on empty query or ambiguous multi-row partial/relationship matches.
         """
-        clean_q = query.strip().lower()
+        clean_q = (query or "").strip().lower()
         for prefix in ("my ", "mera ", "meri ", "our ", "the "):
             if clean_q.startswith(prefix):
                 clean_q = clean_q[len(prefix):].strip()
+        if not clean_q:
+            return None
 
-        cursor = self.conn.cursor()
+        def _row_to_dict(r):
+            return {"name": r[0], "relationship": r[1], "phone": r[2], "notes": r[3], "aliases": r[4], "importance": r[5] or 1}
 
-        # 1. Exact match on name
-        cursor.execute("SELECT name, relationship, phone, notes, aliases, importance FROM entities WHERE lower(name) = ?", (clean_q,))
-        row = cursor.fetchone()
-        if row:
-            return {"name": row[0], "relationship": row[1], "phone": row[2], "notes": row[3], "aliases": row[4], "importance": row[5] or 1}
+        with self._lock:
+            cursor = self.conn.cursor()
 
-        # 2. Match on relationship (e.g. user asks for 'colleague' or 'manager')
-        cursor.execute("SELECT name, relationship, phone, notes, aliases, importance FROM entities WHERE lower(relationship) LIKE ?", (f"%{clean_q}%",))
-        row = cursor.fetchone()
-        if row:
-            return {"name": row[0], "relationship": row[1], "phone": row[2], "notes": row[3], "aliases": row[4], "importance": row[5] or 1}
+            # 1. Exact match on name
+            cursor.execute("SELECT name, relationship, phone, notes, aliases, importance FROM entities WHERE lower(name) = ?", (clean_q,))
+            row = cursor.fetchone()
+            if row:
+                return _row_to_dict(row)
 
-        # 3. Match on aliases
-        cursor.execute("SELECT name, relationship, phone, notes, aliases, importance FROM entities WHERE lower(aliases) LIKE ?", (f"%{clean_q}%",))
-        row = cursor.fetchone()
-        if row:
-            return {"name": row[0], "relationship": row[1], "phone": row[2], "notes": row[3], "aliases": row[4], "importance": row[5] or 1}
+            # 2. Exact token match on aliases
+            cursor.execute("SELECT name, relationship, phone, notes, aliases, importance FROM entities WHERE aliases IS NOT NULL AND aliases != ''")
+            alias_matches = []
+            for r in cursor.fetchall():
+                alias_tokens = [t.strip().lower() for t in str(r[4]).replace(";", ",").split(",") if t.strip()]
+                if clean_q in alias_tokens:
+                    alias_matches.append(r)
+            if len(alias_matches) == 1:
+                return _row_to_dict(alias_matches[0])
 
-        # 4. Partial substring match on name
-        cursor.execute("SELECT name, relationship, phone, notes, aliases, importance FROM entities WHERE lower(name) LIKE ?", (f"%{clean_q}%",))
-        row = cursor.fetchone()
-        if row:
-            return {"name": row[0], "relationship": row[1], "phone": row[2], "notes": row[3], "aliases": row[4], "importance": row[5] or 1}
+            # 3. Exact match on relationship (only if unambiguous)
+            cursor.execute("SELECT name, relationship, phone, notes, aliases, importance FROM entities WHERE lower(trim(relationship)) = ?", (clean_q,))
+            rel_rows = cursor.fetchall()
+            if len(rel_rows) == 1:
+                return _row_to_dict(rel_rows[0])
+            if len(rel_rows) > 1:
+                return None
+
+            # 4. Partial substring match on name (only if unambiguous single match)
+            cursor.execute("SELECT name, relationship, phone, notes, aliases, importance FROM entities WHERE lower(name) LIKE ?", (f"%{clean_q}%",))
+            partial_rows = cursor.fetchall()
+            if len(partial_rows) == 1:
+                return _row_to_dict(partial_rows[0])
 
         return None
 

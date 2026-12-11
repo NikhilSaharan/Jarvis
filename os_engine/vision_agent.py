@@ -116,7 +116,7 @@ class VisionOmniAgent:
         Visually perceives Teams, locates the dial/contact element, searches person, and clicks Call.
         """
         attach_thread_to_default_desktop()
-        subprocess.run(["cmd.exe", "/c", "start msteams:"], shell=True)
+        os.startfile("msteams:")
         time.sleep(1.2)
 
         import uiautomation as auto
