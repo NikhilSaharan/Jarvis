@@ -1,6 +1,6 @@
 {
-  "versionCode": 33,
-  "versionName": "1.4.0",
+  "versionCode": 34,
+  "versionName": "1.4.1",
   "apkUrl": "https://github.com/NikhilSaharan/Jarvis/releases/download/latest/app-debug.apk",
-  "changelog": "Full 100% Free On-Device Sherpa-ONNX Neural Audio Pipeline (GTCRN Denoiser + Silero VAD + Zipformer 'Jarvis' KWS Wake-Word + 3D-Speaker CAM++ Voice Lock) + Smart Bluetooth Earbuds / BLE Headset / Wired Mic Routing + Raw UNPROCESSED Whisper-Preserving Capture + Background Chatter Filtering (No External Accounts or Extra API Keys Needed)."
+  "changelog": "Fix 2-second mic reopen loop during BT SCO cooldown, remove -24dB UNPROCESSED mic drop in favor of VOICE_RECOGNITION+GTCRN, add OnCommunicationDeviceChangedListener 1.5s BT SCO handshake + 2.7s initial zero warmup, and recalibrate SileroVAD/pitch thresholds for soft voice."
 }

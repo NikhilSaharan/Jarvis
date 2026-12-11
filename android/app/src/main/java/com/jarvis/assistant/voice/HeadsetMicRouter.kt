@@ -12,18 +12,14 @@ import android.media.MediaRecorder
 import android.os.Build
 import androidx.core.content.ContextCompat
 import com.jarvis.assistant.debug.JarvisLogStore
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 
 /**
  * Dynamically routes AudioRecord input to connected headset/earbud microphones so
- * close-talk earbud mics (3-8cm from user's mouth) are used instead of the distant phone mic.
- *
- * Priority order:
- * 1. Wired / USB headset (`TYPE_WIRED_HEADSET`, `TYPE_USB_HEADSET`) — zero impact on music playback.
- * 2. LE Audio BLE headset (`TYPE_BLE_HEADSET`, Android 13+) — high-quality duplex mic without HFP loss.
- * 3. Classic Bluetooth TWS / Neckband (`TYPE_BLUETOOTH_SCO`) — uses HFP SCO when preferred & healthy,
- *    with automatic fallback if headset SCO drops to digital zero.
- * 4. Device mic (`UNPROCESSED` when GTCRN neural denoiser is active so whispers aren't OEM-gated,
- *    falling back cleanly to `VOICE_RECOGNITION` -> `MIC`).
+ * close-talk earbud mics (3-8cm from user's mouth) are used instead of the distant phone mic,
+ * without triggering infinite reopen loops or -24dB raw UNPROCESSED volume starvation.
  */
 object HeadsetMicRouter {
 
@@ -45,13 +41,36 @@ object HeadsetMicRouter {
     @Volatile
     private var scoCooldownUntilMs = 0L
 
-    fun reportScoFailureCooldown() {
-        scoCooldownUntilMs = System.currentTimeMillis() + 45_000L
-        JarvisLogStore.log("MIC_ROUTE", "Bluetooth SCO returned muted audio; cooling down 45s and using fallback mic.")
+    private val callbackExecutor = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "JarvisBtCommListener").apply { isDaemon = true }
     }
 
-    fun hasConnectedHeadsetInput(context: Context, audioManager: AudioManager): Boolean {
-        return findExternalInputDevice(context, audioManager, allowSco = true) != null
+    fun reportScoFailureCooldown(durationMs: Long = 60_000L) {
+        scoCooldownUntilMs = System.currentTimeMillis() + durationMs
+        JarvisLogStore.log(
+            "MIC_ROUTE",
+            "Bluetooth SCO unavailable/muted; keeping built-in mic active for ${durationMs / 1000}s."
+        )
+    }
+
+    fun isScoInCooldown(): Boolean = System.currentTimeMillis() < scoCooldownUntilMs
+
+    /**
+     * Authoritative check shared by both openBestAudioRecord() and PassiveVoiceCaptureEngine's
+     * route watchdog so built-in mic NEVER ping-pongs when SCO is in cooldown or media is playing.
+     */
+    fun isExternalRouteEligible(
+        context: Context,
+        audioManager: AudioManager,
+        isMediaPlaying: Boolean
+    ): Boolean {
+        val btMode = VoiceprintManager.getEarbudMicMode(context)
+        if (btMode == VoiceprintManager.EarbudMicMode.PHONE_MIC_ONLY) return false
+        if (findNonScoExternalInput(context, audioManager) != null) return true
+        val allowSco = (btMode == VoiceprintManager.EarbudMicMode.ALWAYS_BT_SCO || !isMediaPlaying) &&
+            !isScoInCooldown() &&
+            hasBluetoothPermission(context)
+        return allowSco && findScoInputDevice(audioManager) != null && hasActiveScoCommDevice(audioManager)
     }
 
     @SuppressLint("MissingPermission")
@@ -63,40 +82,32 @@ object HeadsetMicRouter {
         isMediaPlaying: Boolean
     ): MicSession? {
         val btEarbudMode = VoiceprintManager.getEarbudMicMode(context)
+        val allowExternalAny = btEarbudMode != VoiceprintManager.EarbudMicMode.PHONE_MIC_ONLY
         val allowClassicSco = when (btEarbudMode) {
             VoiceprintManager.EarbudMicMode.ALWAYS_BT_SCO -> true
             VoiceprintManager.EarbudMicMode.SMART_AUTO -> !isMediaPlaying
             VoiceprintManager.EarbudMicMode.PHONE_MIC_ONLY -> false
-        } && System.currentTimeMillis() >= scoCooldownUntilMs
+        } && !isScoInCooldown()
 
-        val allowExternalAny = btEarbudMode != VoiceprintManager.EarbudMicMode.PHONE_MIC_ONLY
-
-        // 1. Try Wired / USB or BLE Audio headset first (works seamlessly alongside A2DP/media)
+        // 1. Try Wired / USB or LE Audio headset first (zero A2DP quality impact, uses VOICE_RECOGNITION gain)
         if (allowExternalAny) {
             val nonScoHeadset = findNonScoExternalInput(context, audioManager)
             if (nonScoHeadset != null) {
                 val (device, kind) = nonScoHeadset
-                val prefersUnprocessed = SherpaOnnxAudioEngine.hasDenoiser() && supportsUnprocessed(audioManager)
-                val sources = if (prefersUnprocessed) {
-                    intArrayOf(
-                        MediaRecorder.AudioSource.UNPROCESSED,
-                        MediaRecorder.AudioSource.VOICE_RECOGNITION,
-                        MediaRecorder.AudioSource.MIC
-                    )
-                } else {
-                    intArrayOf(MediaRecorder.AudioSource.VOICE_RECOGNITION, MediaRecorder.AudioSource.MIC)
-                }
+                val sources = intArrayOf(
+                    MediaRecorder.AudioSource.VOICE_RECOGNITION,
+                    MediaRecorder.AudioSource.MIC
+                )
                 for (src in sources) {
                     val ar = tryBuildAudioRecord(src, sampleRate, bufferSize) ?: continue
-                    val routed = trySetPreferredDevice(ar, device)
-                    if (routed) {
+                    if (trySetPreferredDevice(ar, device)) {
                         val label = device.productName?.toString().orEmpty().ifBlank { kind.name }
                         return MicSession(
                             audioRecord = ar,
                             routeKind = kind,
                             deviceLabel = label,
                             scoActivated = false,
-                            usesUnprocessedSource = (src == MediaRecorder.AudioSource.UNPROCESSED)
+                            usesUnprocessedSource = false
                         )
                     }
                     try { ar.release() } catch (_: Exception) {}
@@ -104,11 +115,11 @@ object HeadsetMicRouter {
             }
         }
 
-        // 2. Try Classic Bluetooth Earbuds (HFP SCO) so TWS close-talk mic replaces pocket/table phone mic
-        if (allowClassicSco && hasBluetoothPermission(context)) {
+        // 2. Try Classic Bluetooth Earbuds (HFP SCO) ONLY when genuine SCO communication device confirms active
+        if (allowClassicSco && hasBluetoothPermission(context) && hasActiveScoCommDevice(audioManager)) {
             val scoInput = findScoInputDevice(audioManager)
             if (scoInput != null) {
-                val scoReady = tryActivateBluetoothSco(audioManager)
+                val scoReady = tryActivateBluetoothScoAndWait(audioManager)
                 if (scoReady) {
                     val scoSources = intArrayOf(
                         MediaRecorder.AudioSource.VOICE_COMMUNICATION,
@@ -130,32 +141,27 @@ object HeadsetMicRouter {
                         try { ar.release() } catch (_: Exception) {}
                     }
                     releaseBluetoothSco(audioManager)
+                    reportScoFailureCooldown()
+                } else {
+                    reportScoFailureCooldown()
                 }
             }
         }
 
-        // 3. Fallback: Built-in device mic (UNPROCESSED preserves whispers when GTCRN neural denoiser is loaded)
-        val prefersUnprocessed = SherpaOnnxAudioEngine.hasDenoiser() && supportsUnprocessed(audioManager)
-        val builtInSources = if (prefersUnprocessed) {
-            intArrayOf(
-                MediaRecorder.AudioSource.UNPROCESSED,
-                MediaRecorder.AudioSource.VOICE_RECOGNITION,
-                MediaRecorder.AudioSource.MIC
-            )
-        } else {
-            intArrayOf(
-                MediaRecorder.AudioSource.VOICE_RECOGNITION,
-                MediaRecorder.AudioSource.MIC
-            )
-        }
+        // 3. Built-in device mic: ALWAYS use VOICE_RECOGNITION -> MIC (CDD-calibrated gain, preserves soft speech)
+        // NOTE: Do NOT use UNPROCESSED here — on OnePlus/Qualcomm HALs it drops sensitivity by ~24dB!
+        val builtInSources = intArrayOf(
+            MediaRecorder.AudioSource.VOICE_RECOGNITION,
+            MediaRecorder.AudioSource.MIC
+        )
         for (src in builtInSources) {
             val ar = tryBuildAudioRecord(src, sampleRate, bufferSize) ?: continue
             return MicSession(
                 audioRecord = ar,
                 routeKind = RouteKind.BUILT_IN_MIC,
-                deviceLabel = if (src == MediaRecorder.AudioSource.UNPROCESSED) "Built-in Mic (Raw+GTCRN)" else "Built-in Mic",
+                deviceLabel = if (src == MediaRecorder.AudioSource.VOICE_RECOGNITION) "Phone Mic (VR+GTCRN)" else "Phone Mic (MIC+GTCRN)",
                 scoActivated = false,
-                usesUnprocessedSource = (src == MediaRecorder.AudioSource.UNPROCESSED)
+                usesUnprocessedSource = false
             )
         }
         return null
@@ -185,27 +191,17 @@ object HeadsetMicRouter {
             return nonSco.first.productName?.toString().orEmpty().ifBlank { "Headset Mic" }
         }
         val sco = findScoInputDevice(audioManager)
-        if (sco != null && hasBluetoothPermission(context) && btMode != VoiceprintManager.EarbudMicMode.PHONE_MIC_ONLY) {
+        if (sco != null && hasActiveScoCommDevice(audioManager) && hasBluetoothPermission(context) &&
+            btMode != VoiceprintManager.EarbudMicMode.PHONE_MIC_ONLY
+        ) {
             val name = sco.productName?.toString().orEmpty().ifBlank { "Earbuds" }
-            return if (btMode == VoiceprintManager.EarbudMicMode.ALWAYS_BT_SCO || !isMediaPlaying) {
-                "$name Mic (SCO)"
-            } else {
-                "Phone Mic (Media Stereo Active)"
+            return when {
+                isScoInCooldown() -> "Phone Mic (BT SCO Standby)"
+                btMode == VoiceprintManager.EarbudMicMode.ALWAYS_BT_SCO || !isMediaPlaying -> "$name Mic (SCO)"
+                else -> "Phone Mic (Media Stereo Active)"
             }
         }
         return "Phone Mic"
-    }
-
-    private fun findExternalInputDevice(
-        context: Context,
-        audioManager: AudioManager,
-        allowSco: Boolean
-    ): Pair<AudioDeviceInfo, RouteKind>? {
-        findNonScoExternalInput(context, audioManager)?.let { return it }
-        if (allowSco && hasBluetoothPermission(context)) {
-            findScoInputDevice(audioManager)?.let { return it to RouteKind.CLASSIC_BT_SCO }
-        }
-        return null
     }
 
     private fun findNonScoExternalInput(
@@ -217,7 +213,6 @@ object HeadsetMicRouter {
         } catch (_: Exception) {
             return null
         }
-        // Prefer wired/USB headset first, then BLE Audio headset (API 33+)
         val wired = inputs.firstOrNull {
             it.type == AudioDeviceInfo.TYPE_WIRED_HEADSET ||
                 it.type == AudioDeviceInfo.TYPE_USB_HEADSET
@@ -231,43 +226,92 @@ object HeadsetMicRouter {
         return null
     }
 
+    private fun hasActiveScoCommDevice(audioManager: AudioManager): Boolean {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            return try {
+                val devs = audioManager.availableCommunicationDevices
+                devs.any { it.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO }
+            } catch (_: Exception) {
+                false
+            }
+        }
+        return try {
+            val inputs = audioManager.getDevices(AudioManager.GET_DEVICES_INPUTS)
+            inputs.any { it.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO }
+        } catch (_: Exception) {
+            false
+        }
+    }
+
     private fun findScoInputDevice(audioManager: AudioManager): AudioDeviceInfo? {
         val inputs = try {
             audioManager.getDevices(AudioManager.GET_DEVICES_INPUTS)
         } catch (_: Exception) {
             return null
         }
-        return inputs.firstOrNull { it.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO }
+        val scoDevices = inputs.filter { it.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO }
+        if (scoDevices.isEmpty()) return null
+        // Prefer real paired BT device with MAC address over virtual phone-model HAL stubs
+        return scoDevices.firstOrNull {
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.P && it.address.isNotBlank()
+        } ?: scoDevices.firstOrNull()
     }
 
     @Suppress("DEPRECATION")
-    private fun tryActivateBluetoothSco(audioManager: AudioManager): Boolean {
+    private fun tryActivateBluetoothScoAndWait(audioManager: AudioManager): Boolean {
         return try {
             val modeNow = audioManager.mode
             if (modeNow == AudioManager.MODE_IN_CALL) return false
 
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                 val commDevs = audioManager.availableCommunicationDevices
-                val target = commDevs.firstOrNull { it.type == AudioDeviceInfo.TYPE_BLE_HEADSET }
-                    ?: commDevs.firstOrNull { it.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO }
+                val target = commDevs.firstOrNull { it.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO }
                     ?: return false
-                audioManager.mode = AudioManager.MODE_IN_COMMUNICATION
-                val ok = audioManager.setCommunicationDevice(target)
-                if (!ok) {
-                    audioManager.mode = AudioManager.MODE_NORMAL
-                } else {
-                    try { Thread.sleep(160L) } catch (_: InterruptedException) {}
+
+                if (audioManager.communicationDevice?.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO) {
+                    return true
                 }
-                ok
+
+                val latch = CountDownLatch(1)
+                val listener = AudioManager.OnCommunicationDeviceChangedListener { dev ->
+                    if (dev?.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO) {
+                        latch.countDown()
+                    }
+                }
+                audioManager.addOnCommunicationDeviceChangedListener(callbackExecutor, listener)
+                return try {
+                    audioManager.mode = AudioManager.MODE_IN_COMMUNICATION
+                    val reqOk = audioManager.setCommunicationDevice(target)
+                    if (!reqOk) {
+                        releaseBluetoothSco(audioManager)
+                        false
+                    } else {
+                        latch.await(1500L, TimeUnit.MILLISECONDS)
+                        val activeType = audioManager.communicationDevice?.type
+                        if (activeType == AudioDeviceInfo.TYPE_BLUETOOTH_SCO) {
+                            true
+                        } else {
+                            JarvisLogStore.log("MIC_ROUTE_WARN", "BT SCO handshake did not confirm within 1.5s (active=$activeType).")
+                            releaseBluetoothSco(audioManager)
+                            false
+                        }
+                    }
+                } finally {
+                    try {
+                        audioManager.removeOnCommunicationDeviceChangedListener(listener)
+                    } catch (_: Exception) {
+                    }
+                }
             } else {
                 audioManager.mode = AudioManager.MODE_IN_COMMUNICATION
                 audioManager.isBluetoothScoOn = true
                 audioManager.startBluetoothSco()
-                try { Thread.sleep(220L) } catch (_: InterruptedException) {}
+                try { Thread.sleep(650L) } catch (_: InterruptedException) {}
                 true
             }
         } catch (e: Exception) {
             JarvisLogStore.log("MIC_ROUTE_WARN", "BT SCO activation failed: ${e.message}")
+            releaseBluetoothSco(audioManager)
             false
         }
     }
@@ -312,14 +356,6 @@ object HeadsetMicRouter {
     private fun trySetPreferredDevice(audioRecord: AudioRecord, device: AudioDeviceInfo): Boolean {
         return try {
             audioRecord.setPreferredDevice(device)
-        } catch (_: Exception) {
-            false
-        }
-    }
-
-    private fun supportsUnprocessed(audioManager: AudioManager): Boolean {
-        return try {
-            audioManager.getProperty(AudioManager.PROPERTY_SUPPORT_AUDIO_SOURCE_UNPROCESSED) == "true"
         } catch (_: Exception) {
             false
         }

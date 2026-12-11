@@ -126,9 +126,9 @@ object SherpaOnnxAudioEngine {
                         config = VadModelConfig(
                             sileroVadModelConfig = SileroVadModelConfig(
                                 model = SILERO_ASSET,
-                                threshold = 0.40f,
+                                threshold = 0.34f,
                                 minSilenceDuration = 0.28f,
-                                minSpeechDuration = 0.20f,
+                                minSpeechDuration = 0.16f,
                                 windowSize = 512,
                                 maxSpeechDuration = 6.0f
                             ),

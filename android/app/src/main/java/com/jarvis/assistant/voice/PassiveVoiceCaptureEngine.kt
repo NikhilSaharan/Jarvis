@@ -915,6 +915,7 @@ class PassiveVoiceCaptureEngine(
         var ambientRmsFloor = 140.0
         var bandFloorRms = 65.0
         var consecutiveZeroFrames = 0
+        var scoNonZeroSeen = !micSession.scoActivated
         var exitedDueToZeroMute = false
 
         try {
@@ -965,22 +966,17 @@ class PassiveVoiceCaptureEngine(
                 }
 
                 val now = System.currentTimeMillis()
-                // Periodically re-check if wired/BT earbuds were connected/disconnected or media toggled while idle
-                if (!inSpeech && (now - lastRouteCheckMs) >= 2000L) {
+                // Periodically re-check if an eligible headset became active/inactive or media toggled while idle
+                if (!inSpeech && (now - lastRouteCheckMs) >= 2500L) {
                     lastRouteCheckMs = now
                     val mediaNow = try { audioManager.isMusicActive } catch (_: Exception) { false }
-                    val externalNow = HeadsetMicRouter.hasConnectedHeadsetInput(appContext, audioManager)
-                    val earbudMode = VoiceprintManager.getEarbudMicMode(appContext)
+                    val eligibleExternalNow = HeadsetMicRouter.isExternalRouteEligible(appContext, audioManager, mediaNow)
                     val shouldSwitchToHeadset = micSession.routeKind == HeadsetMicRouter.RouteKind.BUILT_IN_MIC &&
-                        externalNow &&
-                        earbudMode != VoiceprintManager.EarbudMicMode.PHONE_MIC_ONLY &&
-                        (!mediaNow || earbudMode == VoiceprintManager.EarbudMicMode.ALWAYS_BT_SCO)
-                    val shouldDropScoForStereo = micSession.scoActivated &&
-                        mediaNow &&
-                        earbudMode == VoiceprintManager.EarbudMicMode.SMART_AUTO
-                    val shouldStopExternal = micSession.routeKind != HeadsetMicRouter.RouteKind.BUILT_IN_MIC && !externalNow
-                    if (shouldSwitchToHeadset || shouldDropScoForStereo || shouldStopExternal) {
-                        JarvisLogStore.log("MIC_ROUTE", "Audio hardware/media state changed (ext=$externalNow media=$mediaNow); switching route.")
+                        eligibleExternalNow
+                    val shouldExitExternal = micSession.routeKind != HeadsetMicRouter.RouteKind.BUILT_IN_MIC &&
+                        !eligibleExternalNow
+                    if (shouldSwitchToHeadset || shouldExitExternal) {
+                        JarvisLogStore.log("MIC_ROUTE", "Audio route state changed (eligibleExt=$eligibleExternalNow media=$mediaNow); switching route.")
                         break
                     }
                 }
@@ -992,7 +988,8 @@ class PassiveVoiceCaptureEngine(
                 if (rms < 0.5) {
                     consecutiveZeroFrames++
                     val maxZeros = when {
-                        micSession.scoActivated -> 40
+                        micSession.scoActivated && !scoNonZeroSeen -> 85 // ~2.7s BT eSCO handshake warmup
+                        micSession.scoActivated -> 45
                         isInCallNow -> 45
                         else -> 120
                     }
@@ -1005,6 +1002,7 @@ class PassiveVoiceCaptureEngine(
                     }
                 } else {
                     consecutiveZeroFrames = 0
+                    scoNonZeroSeen = true
                 }
 
                 if (!inSpeech) {
@@ -1020,10 +1018,10 @@ class PassiveVoiceCaptureEngine(
                         (bandFloorRms * 0.990 + minOf(speechRms, bandFloorRms * 2.5) * 0.010).coerceIn(28.0, 800.0)
                     }
 
-                    val onsetBandThreshold = maxOf(95.0, bandFloorRms * 2.15)
-                    val onsetRmsThreshold = maxOf(165.0, ambientRmsFloor * 1.75)
+                    val onsetBandThreshold = maxOf(85.0, bandFloorRms * 2.05)
+                    val onsetRmsThreshold = maxOf(140.0, ambientRmsFloor * 1.65)
                     val onsetTriggered = if (sileroSpeech != null) {
-                        (sileroSpeech && speechRms >= maxOf(62.0, bandFloorRms * 1.45)) ||
+                        (sileroSpeech && speechRms >= maxOf(30.0, bandFloorRms * 1.15)) ||
                             (speechRms >= onsetBandThreshold && rms >= onsetRmsThreshold)
                     } else {
                         speechRms >= onsetBandThreshold && rms >= onsetRmsThreshold
@@ -1067,9 +1065,9 @@ class PassiveVoiceCaptureEngine(
                 if (speechRms > peakSpeechBandRms) peakSpeechBandRms = speechRms
 
                 // Hybrid Silero VAD + peak-proportional offset hysteresis ensures speech returns cleanly to silence in 320ms
-                val offsetBandThreshold = maxOf(78.0, utteranceStartBandFloor * 1.45, peakSpeechBandRms * 0.24)
+                val offsetBandThreshold = maxOf(68.0, utteranceStartBandFloor * 1.40, peakSpeechBandRms * 0.24)
                 val stillActiveVoice = if (sileroSpeech != null) {
-                    (sileroSpeech && speechRms >= maxOf(55.0, bandFloorRms * 1.25)) ||
+                    (sileroSpeech && speechRms >= maxOf(26.0, bandFloorRms * 1.05)) ||
                         speechRms >= offsetBandThreshold
                 } else {
                     speechRms >= offsetBandThreshold
@@ -1094,7 +1092,7 @@ class PassiveVoiceCaptureEngine(
                     } else {
                         curBytes
                     }
-                    if (!VoiceprintManager.hasHumanSpeechActivity(tailBytes) || sileroSpeech == false) {
+                    if (!VoiceprintManager.hasHumanSpeechActivity(tailBytes) && sileroSpeech != true) {
                         stuckNoiseBailout = true
                         ambientRmsFloor = maxOf(ambientRmsFloor, rms * 0.95).coerceIn(55.0, 1800.0)
                         bandFloorRms = maxOf(bandFloorRms, speechRms * 0.95).coerceIn(28.0, 800.0)
@@ -1140,8 +1138,8 @@ class PassiveVoiceCaptureEngine(
                     val clipPeakBandRms = peakSpeechBandRms
                     peakRms = 0.0
                     peakSpeechBandRms = 0.0
-                    val minBandRequired = if (SherpaOnnxAudioEngine.hasSileroVad()) 68.0 else 105.0
-                    val minRmsRequired = if (SherpaOnnxAudioEngine.hasSileroVad()) 110.0 else 180.0
+                    val minBandRequired = if (SherpaOnnxAudioEngine.hasSileroVad()) 34.0 else 95.0
+                    val minRmsRequired = if (SherpaOnnxAudioEngine.hasSileroVad()) 65.0 else 150.0
                     val hadMeaningfulSignal = capturedMs >= MIN_UTTERANCE_MS &&
                         capturedActiveMs >= 135L &&
                         clipPeakBandRms >= minBandRequired &&
@@ -1151,8 +1149,8 @@ class PassiveVoiceCaptureEngine(
                     // 1. Apply GTCRN deep neural speech enhancement to strip street traffic, horns, wind & noise
                     val denoisedPcm = SherpaOnnxAudioEngine.denoisePcm16(rawPcm)
                     val denoisedRms = VoiceprintManager.computePcmRms(denoisedPcm)
-                    val gtcrnDroppedToSilence = SherpaOnnxAudioEngine.hasDenoiser() && denoisedRms < 32.0
-                    val evalPcm = if (SherpaOnnxAudioEngine.hasDenoiser() && denoisedRms >= 32.0) denoisedPcm else rawPcm
+                    val gtcrnDroppedToSilence = SherpaOnnxAudioEngine.hasDenoiser() && denoisedRms < 18.0
+                    val evalPcm = if (SherpaOnnxAudioEngine.hasDenoiser() && denoisedRms >= 18.0) denoisedPcm else rawPcm
 
                     // 2. Pre-dispatch human-voice periodicity check (never bypassed by Vosk noise hallucinations)
                     if (!forceForwardForChallenge && (gtcrnDroppedToSilence || !VoiceprintManager.hasHumanSpeechActivity(evalPcm))) {

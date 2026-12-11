@@ -941,7 +941,7 @@ object VoiceprintManager {
         if (sampleCount < 640) return false
         val shorts = ShortArray(sampleCount)
         ByteBuffer.wrap(pcmBytes).order(ByteOrder.LITTLE_ENDIAN).asShortBuffer().get(shorts)
-        val frameF0s = extractPitchF0s(shorts, minRms = 195.0, minCorr = 0.44)
+        val frameF0s = extractPitchF0s(shorts, minRms = 85.0, minCorr = 0.42)
         return frameF0s.size >= 2
     }
 
@@ -1039,9 +1039,9 @@ object VoiceprintManager {
             val a = kotlin.math.abs(s.toInt())
             if (a > maxAbs) maxAbs = a
         }
-        // Only boost verified voiced soft speech (peak 900..7500); never amplify unvoiced static/noise
-        if (maxAbs !in 900..7500) return pcmBytes
-        if (extractPitchF0s(shorts, minRms = 195.0, minCorr = 0.44).size < 2) return pcmBytes
+        // Only boost verified voiced soft speech (peak 600..8500); never amplify unvoiced static/noise
+        if (maxAbs !in 600..8500) return pcmBytes
+        if (extractPitchF0s(shorts, minRms = 85.0, minCorr = 0.42).size < 2) return pcmBytes
         val gain = (11000.0 / maxAbs.toDouble()).coerceIn(1.15, 2.2)
         val out = ByteArray(pcmBytes.size)
         val outBuf = ByteBuffer.wrap(out).order(ByteOrder.LITTLE_ENDIAN).asShortBuffer()
