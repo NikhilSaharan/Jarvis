@@ -135,4 +135,6 @@ dependencies {
     // Offline low-power wake-word detection ("Jarvis") without stealing Audio Focus from Hotstar/Reels
     implementation("net.java.dev.jna:jna:5.18.1@aar")
     implementation("com.alphacephei:vosk-android:0.3.75@aar")
+
+    testImplementation("junit:junit:4.13.2")
 }
