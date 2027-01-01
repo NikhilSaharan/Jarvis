@@ -21,7 +21,6 @@ import android.os.UserManager
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import com.jarvis.assistant.MainActivity
-import com.jarvis.assistant.R
 import com.jarvis.assistant.debug.JarvisLogStore
 import com.jarvis.assistant.engine.JarvisCommandExecutor
 import com.jarvis.assistant.memory.JarvisMemoryManager
@@ -116,53 +115,13 @@ class AlwaysOnVoiceService : Service() {
                 scheduleWatchdogAlarm(appCtx, WATCHDOG_INTERVAL_MS)
                 return
             }
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE &&
-                (reason == Intent.ACTION_BOOT_COMPLETED || reason == Intent.ACTION_LOCKED_BOOT_COMPLETED)
-            ) {
-                JarvisLogStore.log("ALWAYS_ON_WARN", "Android 14+ blocks mic FGS from boot; prompting user tap.")
-                postTapToResumeNotification(appCtx)
-                return
-            }
             JarvisLogStore.log("ALWAYS_ON", "Auto-restarting permanent mic ($reason)...")
             val intent = Intent(appCtx, AlwaysOnVoiceService::class.java).setAction(ACTION_START)
             try {
                 ContextCompat.startForegroundService(appCtx, intent)
             } catch (e: Exception) {
                 JarvisLogStore.log("ALWAYS_ON_WARN", "Deferred auto-restart ($reason): ${e.message}")
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-                    postTapToResumeNotification(appCtx)
-                } else {
-                    scheduleWatchdogAlarm(appCtx, 5000L)
-                }
-            }
-        }
-
-        private fun postTapToResumeNotification(context: Context) {
-            try {
-                val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && nm.getNotificationChannel(CHANNEL_ID) == null) {
-                    nm.createNotificationChannel(
-                        NotificationChannel(CHANNEL_ID, "J.A.R.V.I.S. 24/7 Voice", NotificationManager.IMPORTANCE_LOW)
-                    )
-                }
-                val tapIntent = Intent(context, MainActivity::class.java).apply {
-                    flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
-                }
-                val piFlags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-                    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-                } else {
-                    PendingIntent.FLAG_UPDATE_CURRENT
-                }
-                val pi = PendingIntent.getActivity(context, 404, tapIntent, piFlags)
-                val notif = NotificationCompat.Builder(context, CHANNEL_ID)
-                    .setSmallIcon(R.drawable.ic_jarvis_launcher)
-                    .setContentTitle("J.A.R.V.I.S. Mic Ready")
-                    .setContentText("Phone reboot hua hai — 24/7 mic chalu karne ke liye tap karein.")
-                    .setContentIntent(pi)
-                    .setAutoCancel(true)
-                    .build()
-                nm.notify(NOTIFICATION_ID + 1, notif)
-            } catch (_: Exception) {
+                scheduleWatchdogAlarm(appCtx, 5000L)
             }
         }
 
@@ -559,8 +518,7 @@ class AlwaysOnVoiceService : Service() {
             ) { checkRes ->
                 if (checkRes.matched && held != null) {
                     VoiceprintManager.learnOwnerAcousticSample(this, captured.rawPcm)
-                    VoiceprintManager.learnOwnerNeuralSample(this, captured.rawPcm)
-                    JarvisLogStore.log("VOICE_LOCK", "Secret code VERIFIED! Running held command: '$heldTranscript'")
+                    JarvisLogStore.log("VOICE_LOCK", "Secret code VERIFIED ('${checkRes.heardText}')! Running held command: '$heldTranscript'")
                     updateNotificationText("Verified! Execute kar raha hoon...")
                     commandExecutor.executePreParsedDecision(held, heldTranscript, sourceTag = "USER_VOICE") {
                         releaseMicDispatchLock(140L)
@@ -581,13 +539,8 @@ class AlwaysOnVoiceService : Service() {
         when (captured.verification.tier) {
             VoiceprintManager.MatchTier.TRUSTED -> {
                 val speakerVerified = VoiceprintManager.isLockActive(this) && captured.verification.allowed
-                if (speakerVerified) {
-                    if (!VoiceprintManager.hasAcousticProfile(this)) {
-                        VoiceprintManager.learnOwnerAcousticSample(this, captured.rawPcm)
-                    }
-                    if (!VoiceprintManager.hasNeuralProfile(this)) {
-                        VoiceprintManager.learnOwnerNeuralSample(this, captured.rawPcm)
-                    }
+                if (speakerVerified && !VoiceprintManager.hasAcousticProfile(this)) {
+                    VoiceprintManager.learnOwnerAcousticSample(this, captured.rawPcm)
                 }
                 commandExecutor.executeAudioCommand(
                     wavBytes = captured.wavBytes,

@@ -46,39 +46,38 @@ android {
         applicationId = "com.jarvis.assistant"
         minSdk = 26
         targetSdk = 34
-        versionCode = 34
-        versionName = "1.4.1"
+        versionCode = 32
+        versionName = "1.3.9"
 
         ndk {
             abiFilters += listOf("armeabi-v7a", "arm64-v8a", "x86_64")
         }
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+
+        val apiKey = getConfigSecret("GEMINI_API_KEY")
+        buildConfigField("String", "GEMINI_API_KEY", "\"$apiKey\"")
+        val groqKey = getConfigSecret("GROQ_API_KEY")
+        buildConfigField("String", "GROQ_API_KEY", "\"$groqKey\"")
     }
 
     signingConfigs {
-        val ksPath = System.getenv("KEYSTORE_FILE") ?: getConfigSecret("KEYSTORE_FILE")
-        val ksPass = System.getenv("KEYSTORE_PASSWORD") ?: getConfigSecret("KEYSTORE_PASSWORD")
-        val kAlias = System.getenv("KEY_ALIAS") ?: getConfigSecret("KEY_ALIAS")
-        val kPass = System.getenv("KEY_PASSWORD") ?: getConfigSecret("KEY_PASSWORD")
-        if (ksPath.isNotBlank() && ksPass.isNotBlank() && kAlias.isNotBlank() && kPass.isNotBlank() && file(ksPath).exists()) {
-            create("release") {
-                storeFile = file(ksPath)
-                storePassword = ksPass
-                keyAlias = kAlias
-                keyPassword = kPass
-                enableV1Signing = true
-                enableV2Signing = true
-                enableV3Signing = true
-                enableV4Signing = true
-            }
+        create("release") {
+            storeFile = file("jarvis-release.jks")
+            storePassword = "jarvis12345"
+            keyAlias = "jarvis"
+            keyPassword = "jarvis12345"
+            enableV1Signing = true
+            enableV2Signing = true
+            enableV3Signing = true
+            enableV4Signing = true
         }
     }
 
     buildTypes {
         release {
             isMinifyEnabled = false
-            signingConfigs.findByName("release")?.let { signingConfig = it }
+            signingConfig = signingConfigs.getByName("release")
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
@@ -86,6 +85,7 @@ android {
         }
         debug {
             isMinifyEnabled = false
+            signingConfig = signingConfigs.getByName("release")
         }
     }
 
@@ -107,16 +107,9 @@ android {
         abortOnError = false
         checkReleaseBuilds = false
     }
-
-    packaging {
-        jniLibs {
-            pickFirsts += listOf("lib/**/libc++_shared.so")
-        }
-    }
 }
 
 dependencies {
-    implementation(fileTree(mapOf("dir" to "libs", "include" to listOf("*.aar"))))
     implementation("androidx.core:core-ktx:1.12.0")
     implementation("androidx.appcompat:appcompat:1.6.1")
     implementation("com.google.android.material:material:1.11.0")
@@ -125,9 +118,6 @@ dependencies {
     implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.7.0")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.7.3")
 
-    // Security: EncryptedSharedPreferences backed by Android Keystore
-    implementation("androidx.security:security-crypto:1.1.0-alpha06")
-
     // Networking & JSON for Gemini API and ElevenLabs
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
     implementation("com.google.code.gson:gson:2.10.1")
@@ -135,6 +125,4 @@ dependencies {
     // Offline low-power wake-word detection ("Jarvis") without stealing Audio Focus from Hotstar/Reels
     implementation("net.java.dev.jna:jna:5.18.1@aar")
     implementation("com.alphacephei:vosk-android:0.3.75@aar")
-
-    testImplementation("junit:junit:4.13.2")
 }

@@ -461,25 +461,17 @@ class PassiveVoiceCaptureEngine(
             minSpokenMs: Long = 1800L
         ): Result<EnrollmentRecording> {
             val appCtx = context.applicationContext
-            val audioManager = appCtx.getSystemService(Context.AUDIO_SERVICE) as AudioManager
             val dirs = ensureModelsDownloadedSync(
                 context = appCtx,
                 isCancelled = isCancelled,
                 onProgress = { msg -> onProgress(msg, 0, false) }
             ) ?: return Result.failure(IOException("Offline voice models download nahi ho sake (internet check karein)."))
 
-            SherpaOnnxAudioEngine.initializeCore(appCtx)
-            SherpaOnnxAudioEngine.ensureSpeakerModelDownloadedSync(
-                context = appCtx,
-                isCancelled = isCancelled,
-                onProgress = { msg -> onProgress(msg, 0, false) }
-            )
-
             val (asrDir, spkDir) = dirs
             var model: Model? = null
             var spkModel: SpeakerModel? = null
             var recognizer: Recognizer? = null
-            var micSession: HeadsetMicRouter.MicSession? = null
+            var audioRecord: AudioRecord? = null
             var aec: AcousticEchoCanceler? = null
 
             return try {
@@ -497,23 +489,16 @@ class PassiveVoiceCaptureEngine(
                 )
                 val audioBufSize = maxOf(minBuf * 2, 8192)
                 var retryAttempt = 0
-                while (micSession == null && retryAttempt < 4 && !isCancelled()) {
-                    micSession = HeadsetMicRouter.openBestAudioRecord(
-                        context = appCtx,
-                        audioManager = audioManager,
-                        sampleRate = SAMPLE_RATE,
-                        bufferSize = audioBufSize,
-                        isMediaPlaying = false
-                    )
-                    if (micSession == null) {
+                while (audioRecord == null && retryAttempt < 4 && !isCancelled()) {
+                    audioRecord = createPassiveAudioRecord(audioBufSize)
+                    if (audioRecord == null) {
                         retryAttempt++
                         try { Thread.sleep(160L) } catch (_: InterruptedException) {}
                     }
                 }
-                val activeSession = micSession ?: return Result.failure(
+                val activeRecord = audioRecord ?: return Result.failure(
                     IOException("Microphone busy hai, thodi der baad try karein.")
                 )
-                val activeRecord = activeSession.audioRecord
 
                 try {
                     if (AcousticEchoCanceler.isAvailable()) {
@@ -596,14 +581,7 @@ class PassiveVoiceCaptureEngine(
                 var (voskText, spkVec, spkFrames) = spkAccumulator.build()
                 val rawPcm = pcmOut.toByteArray()
                 val cleanPcm = VoiceprintManager.trimTrailingSilencePcm(rawPcm)
-                val denoisedPcm = SherpaOnnxAudioEngine.denoisePcm16(cleanPcm)
-                val evalPcm = if (SherpaOnnxAudioEngine.hasDenoiser() && VoiceprintManager.computePcmRms(denoisedPcm) >= 32.0) {
-                    denoisedPcm
-                } else {
-                    cleanPcm
-                }
-                val acFeatures = VoiceprintManager.extractAcousticFeatures(evalPcm)
-                val neuralVec = SherpaOnnxAudioEngine.extractSpeakerEmbeddingPcm16(evalPcm)
+                val acFeatures = VoiceprintManager.extractAcousticFeatures(cleanPcm)
 
                 if ((spkVec == null || spkVec.isEmpty() || spkFrames < minSpkFrames) && acFeatures.voicedFrames < 14) {
                     val (denseText, denseVec, denseFrames) = extractDenseSpkFallback(recognizer, rawPcm, noiseFloor)
@@ -616,14 +594,13 @@ class PassiveVoiceCaptureEngine(
 
                 val hasUsableAcoustic = acFeatures.voicedFrames >= 14 && acFeatures.vector.isNotEmpty()
                 val hasUsableVosk = spkVec != null && spkVec.isNotEmpty() && spkFrames >= minSpkFrames
-                val hasUsableNeural = neuralVec != null && neuralVec.isNotEmpty()
-                if (!hasUsableAcoustic && !hasUsableVosk && !hasUsableNeural) {
+                if (!hasUsableAcoustic && !hasUsableVosk) {
                     return Result.failure(
                         IOException("Sample bahut chhota ya unclear tha (voice=${acFeatures.voicedFrames}). Thoda clear 2 sec bolein.")
                     )
                 }
 
-                val wav = VoiceprintManager.pcm16ToWav(evalPcm, SAMPLE_RATE)
+                val wav = VoiceprintManager.pcm16ToWav(cleanPcm, SAMPLE_RATE)
                 Result.success(
                     EnrollmentRecording(
                         sample = VoiceprintManager.EnrollmentSample(
@@ -631,8 +608,7 @@ class PassiveVoiceCaptureEngine(
                             spkFrames = maxOf(spkFrames, acFeatures.voicedFrames),
                             pitchHz = acFeatures.pitchHz,
                             acousticVector = acFeatures.vector,
-                            voicedFrames = acFeatures.voicedFrames,
-                            neuralVector = neuralVec
+                            voicedFrames = acFeatures.voicedFrames
                         ),
                         wavBytes = wav,
                         voskText = voskText
@@ -641,8 +617,12 @@ class PassiveVoiceCaptureEngine(
             } catch (e: Exception) {
                 Result.failure(e)
             } finally {
+                try {
+                    if (audioRecord?.recordingState == AudioRecord.RECORDSTATE_RECORDING) audioRecord?.stop()
+                } catch (_: Exception) {
+                }
                 try { aec?.release() } catch (_: Exception) {}
-                HeadsetMicRouter.closeSession(audioManager, micSession)
+                try { audioRecord?.release() } catch (_: Exception) {}
                 try { recognizer?.close() } catch (_: Exception) {}
                 try { spkModel?.close() } catch (_: Exception) {}
                 try { model?.close() } catch (_: Exception) {}
@@ -807,27 +787,15 @@ class PassiveVoiceCaptureEngine(
     }
 
     private fun ensureNativeModelsLoaded(): Boolean {
-        SherpaOnnxAudioEngine.initializeCore(appContext)
-        if (voskModel != null && voskRecognizer != null) {
-            if (!SherpaOnnxAudioEngine.hasNeuralSpeaker() && VoiceprintManager.isLockActive(appContext)) {
-                SherpaOnnxAudioEngine.ensureSpeakerModelDownloadedSync(appContext)
-            }
-            return true
-        }
+        if (voskModel != null && voskRecognizer != null) return true
 
-        notifyState(State.INITIALIZING, "Offline Neural + Voice Lock engine check ho raha hai...")
+        notifyState(State.INITIALIZING, "Offline Voice Lock model check ho raha hai...")
         val dirs = ensureModelsDownloadedSync(
             context = appContext,
             isCancelled = { !desiredListening || released },
             onProgress = { msg -> notifyState(State.DOWNLOADING, msg) },
             onActiveCallChange = { call -> activeDownloadCall = call }
         ) ?: return false
-
-        SherpaOnnxAudioEngine.ensureSpeakerModelDownloadedSync(
-            context = appContext,
-            isCancelled = { !desiredListening || released },
-            onProgress = { msg -> notifyState(State.DOWNLOADING, msg) }
-        )
 
         val (asrDir, spkDir) = dirs
         return try {
@@ -840,10 +808,7 @@ class PassiveVoiceCaptureEngine(
             voskModel = model
             voskSpkModel = spkModel
             voskRecognizer = recognizer
-            JarvisLogStore.log(
-                "VOICE_ENGINE",
-                "Zero-AudioFocus engine loaded (GTCRN=${SherpaOnnxAudioEngine.hasDenoiser()}, SileroVAD=${SherpaOnnxAudioEngine.hasSileroVad()}, KWS=${SherpaOnnxAudioEngine.hasKeywordSpotter()}, 3DSpeaker=${SherpaOnnxAudioEngine.hasNeuralSpeaker()})."
-            )
+            JarvisLogStore.log("VOICE_ENGINE", "Continuous Zero-AudioFocus Voice+Speaker engine loaded.")
             true
         } catch (e: Exception) {
             JarvisLogStore.log("VOICE_ENGINE_ERR", "Native model load failed: ${e.message}")
@@ -862,19 +827,8 @@ class PassiveVoiceCaptureEngine(
         if (minBuf <= 0) return false
 
         val audioBufSize = maxOf(minBuf * 2, 8192)
-        val initialMedia = try {
-            audioManager.isMusicActive
-        } catch (_: Exception) {
-            false
-        }
-        val micSession = HeadsetMicRouter.openBestAudioRecord(
-            context = appContext,
-            audioManager = audioManager,
-            sampleRate = SAMPLE_RATE,
-            bufferSize = audioBufSize,
-            isMediaPlaying = initialMedia
-        )
-        if (micSession == null) {
+        val audioRecord = createPassiveAudioRecord(audioBufSize)
+        if (audioRecord == null) {
             val now = System.currentTimeMillis()
             if (now - lastAudioInitWarnAtMs >= 30_000L) {
                 lastAudioInitWarnAtMs = now
@@ -882,15 +836,10 @@ class PassiveVoiceCaptureEngine(
             }
             return false
         }
-        val audioRecord = micSession.audioRecord
-        JarvisLogStore.log(
-            "MIC_ROUTE",
-            "Active mic='${micSession.deviceLabel}' route=${micSession.routeKind} unprocessed=${micSession.usesUnprocessedSource} sco=${micSession.scoActivated}"
-        )
 
         var aec: AcousticEchoCanceler? = null
         try {
-            if (!micSession.usesUnprocessedSource && AcousticEchoCanceler.isAvailable()) {
+            if (AcousticEchoCanceler.isAvailable()) {
                 aec = AcousticEchoCanceler.create(audioRecord.audioSessionId)?.apply { enabled = true }
             }
         } catch (_: Exception) {
@@ -907,32 +856,24 @@ class PassiveVoiceCaptureEngine(
         var activeSpeechMs = 0L
         var continuousActiveMs = 0L
         var lastContinuousPitchCheckMs = 0L
-        var wakeSessionUntilMs = 0L
-        var lastRouteCheckMs = System.currentTimeMillis()
         var utteranceStartBandFloor = 65.0
         var peakRms = 0.0
         var peakSpeechBandRms = 0.0
         var ambientRmsFloor = 140.0
         var bandFloorRms = 65.0
         var consecutiveZeroFrames = 0
-        var scoNonZeroSeen = !micSession.scoActivated
         var exitedDueToZeroMute = false
 
         try {
             recognizer.reset()
-            SherpaOnnxAudioEngine.resetVad()
             audioRecord.startRecording()
             if (audioRecord.recordingState != AudioRecord.RECORDSTATE_RECORDING) {
                 return false
             }
 
             captureActive = true
-            val lockLabel = when {
-                VoiceprintManager.isWakeWordOnly(appContext) -> "'Jarvis' Wake-Word + ${micSession.deviceLabel}"
-                VoiceprintManager.isLockActive(appContext) -> "Sirf Aapki Awaaz • ${micSession.deviceLabel}"
-                else -> "Neural Clean • ${micSession.deviceLabel}"
-            }
-            notifyState(State.LISTENING, "Sun raha hoon — $lockLabel")
+            val lockLabel = if (VoiceprintManager.isLockActive(appContext)) "Sirf Aapki Awaaz (Voice Lock ON)" else "Direct Voice (0-Pause)"
+            notifyState(State.LISTENING, "Hotstar/Reels ke saath sun raha hoon — $lockLabel")
 
             while (desiredListening && captureActive && !pausedForExecution && !released) {
                 val mode = try {
@@ -940,8 +881,7 @@ class PassiveVoiceCaptureEngine(
                 } catch (_: Exception) {
                     AudioManager.MODE_NORMAL
                 }
-                val isInCallNow = mode == AudioManager.MODE_IN_CALL ||
-                    (!micSession.scoActivated && mode == AudioManager.MODE_IN_COMMUNICATION)
+                val isInCallNow = mode == AudioManager.MODE_IN_CALL || mode == AudioManager.MODE_IN_COMMUNICATION
                 if (isInCallNow && !com.jarvis.assistant.JarvisAccessibilityService.isServiceRunning) {
                     break
                 }
@@ -955,54 +895,29 @@ class PassiveVoiceCaptureEngine(
                         inSpeech = false
                         onsetFrames = 0
                         activeSpeechMs = 0L
-                        continuousActiveMs = 0L
                         utterancePcm.reset()
                         spkAccumulator = SpkAccumulator()
                         recognizer.reset()
-                        SherpaOnnxAudioEngine.resetVad()
                     }
                     preRoll.clear()
                     continue
                 }
 
                 val now = System.currentTimeMillis()
-                // Periodically re-check if an eligible headset became active/inactive or media toggled while idle
-                if (!inSpeech && (now - lastRouteCheckMs) >= 2500L) {
-                    lastRouteCheckMs = now
-                    val mediaNow = try { audioManager.isMusicActive } catch (_: Exception) { false }
-                    val eligibleExternalNow = HeadsetMicRouter.isExternalRouteEligible(appContext, audioManager, mediaNow)
-                    val shouldSwitchToHeadset = micSession.routeKind == HeadsetMicRouter.RouteKind.BUILT_IN_MIC &&
-                        eligibleExternalNow
-                    val shouldExitExternal = micSession.routeKind != HeadsetMicRouter.RouteKind.BUILT_IN_MIC &&
-                        !eligibleExternalNow
-                    if (shouldSwitchToHeadset || shouldExitExternal) {
-                        JarvisLogStore.log("MIC_ROUTE", "Audio route state changed (eligibleExt=$eligibleExternalNow media=$mediaNow); switching route.")
-                        break
-                    }
-                }
-
                 val rms = VoiceprintManager.computePcmRms(chunk, readBytes)
                 val speechRms = computeSpeechBandRms(chunk, readBytes)
-                val sileroSpeech = SherpaOnnxAudioEngine.isVadSpeechChunk(chunk, readBytes)
-
                 if (rms < 0.5) {
                     consecutiveZeroFrames++
-                    val maxZeros = when {
-                        micSession.scoActivated && !scoNonZeroSeen -> 85 // ~2.7s BT eSCO handshake warmup
-                        micSession.scoActivated -> 45
-                        isInCallNow -> 45
-                        else -> 120
-                    }
+                    val maxZeros = if (isInCallNow) 45 else 120
                     if (consecutiveZeroFrames >= maxZeros) {
                         if (!isInCallNow) {
-                            JarvisLogStore.log("VOICE_ENGINE_WARN", "Mic stream muted (digital zero on ${micSession.routeKind}); restarting AudioRecord.")
+                            JarvisLogStore.log("VOICE_ENGINE_WARN", "Mic stream muted (digital zero); restarting AudioRecord.")
                         }
                         exitedDueToZeroMute = true
                         break
                     }
                 } else {
                     consecutiveZeroFrames = 0
-                    scoNonZeroSeen = true
                 }
 
                 if (!inSpeech) {
@@ -1018,19 +933,13 @@ class PassiveVoiceCaptureEngine(
                         (bandFloorRms * 0.990 + minOf(speechRms, bandFloorRms * 2.5) * 0.010).coerceIn(28.0, 800.0)
                     }
 
-                    val onsetBandThreshold = maxOf(85.0, bandFloorRms * 2.05)
-                    val onsetRmsThreshold = maxOf(140.0, ambientRmsFloor * 1.65)
-                    val onsetTriggered = if (sileroSpeech != null) {
-                        (sileroSpeech && speechRms >= maxOf(30.0, bandFloorRms * 1.15)) ||
-                            (speechRms >= onsetBandThreshold && rms >= onsetRmsThreshold)
-                    } else {
-                        speechRms >= onsetBandThreshold && rms >= onsetRmsThreshold
-                    }
+                    val onsetBandThreshold = maxOf(95.0, bandFloorRms * 2.15)
+                    val onsetRmsThreshold = maxOf(165.0, ambientRmsFloor * 1.75)
 
                     preRoll.addLast(chunk.copyOf(readBytes))
                     while (preRoll.size > PRE_ROLL_FRAMES) preRoll.removeFirst()
 
-                    if (onsetTriggered) {
+                    if (speechRms >= onsetBandThreshold && rms >= onsetRmsThreshold) {
                         onsetFrames++
                         if (rms > peakRms) peakRms = rms
                         if (speechRms > peakSpeechBandRms) peakSpeechBandRms = speechRms
@@ -1064,15 +973,9 @@ class PassiveVoiceCaptureEngine(
                 if (rms > peakRms) peakRms = rms
                 if (speechRms > peakSpeechBandRms) peakSpeechBandRms = speechRms
 
-                // Hybrid Silero VAD + peak-proportional offset hysteresis ensures speech returns cleanly to silence in 320ms
-                val offsetBandThreshold = maxOf(68.0, utteranceStartBandFloor * 1.40, peakSpeechBandRms * 0.24)
-                val stillActiveVoice = if (sileroSpeech != null) {
-                    (sileroSpeech && speechRms >= maxOf(26.0, bandFloorRms * 1.05)) ||
-                        speechRms >= offsetBandThreshold
-                } else {
-                    speechRms >= offsetBandThreshold
-                }
-                if (stillActiveVoice) {
+                // Peak-proportional offset hysteresis ensures speech returns cleanly to silence in 320ms
+                val offsetBandThreshold = maxOf(78.0, utteranceStartBandFloor * 1.45, peakSpeechBandRms * 0.24)
+                if (speechRms >= offsetBandThreshold) {
                     lastVoiceMs = now
                     val chunkMs = (readBytes / BYTES_PER_MS).toLong()
                     activeSpeechMs += chunkMs
@@ -1092,7 +995,7 @@ class PassiveVoiceCaptureEngine(
                     } else {
                         curBytes
                     }
-                    if (!VoiceprintManager.hasHumanSpeechActivity(tailBytes) && sileroSpeech != true) {
+                    if (!VoiceprintManager.hasHumanSpeechActivity(tailBytes)) {
                         stuckNoiseBailout = true
                         ambientRmsFloor = maxOf(ambientRmsFloor, rms * 0.95).coerceIn(55.0, 1800.0)
                         bandFloorRms = maxOf(bandFloorRms, speechRms * 0.95).coerceIn(28.0, 800.0)
@@ -1117,7 +1020,6 @@ class PassiveVoiceCaptureEngine(
                     val rawPcm = VoiceprintManager.trimSilenceEdgesPcm(rawAllPcm)
                     spkAccumulator.consume(recognizer.finalResult)
                     recognizer.reset()
-                    SherpaOnnxAudioEngine.resetVad()
                     var (voskText, spkVec, spkFrames) = spkAccumulator.build()
                     spkAccumulator = SpkAccumulator()
                     utterancePcm.reset()
@@ -1138,54 +1040,26 @@ class PassiveVoiceCaptureEngine(
                     val clipPeakBandRms = peakSpeechBandRms
                     peakRms = 0.0
                     peakSpeechBandRms = 0.0
-                    val minBandRequired = if (SherpaOnnxAudioEngine.hasSileroVad()) 34.0 else 95.0
-                    val minRmsRequired = if (SherpaOnnxAudioEngine.hasSileroVad()) 65.0 else 150.0
                     val hadMeaningfulSignal = capturedMs >= MIN_UTTERANCE_MS &&
                         capturedActiveMs >= 135L &&
-                        clipPeakBandRms >= minBandRequired &&
-                        clipPeakRms >= minRmsRequired
+                        clipPeakBandRms >= 105.0 &&
+                        clipPeakRms >= 180.0
                     if (!hadMeaningfulSignal) continue
 
-                    // 1. Apply GTCRN deep neural speech enhancement to strip street traffic, horns, wind & noise
-                    val denoisedPcm = SherpaOnnxAudioEngine.denoisePcm16(rawPcm)
-                    val denoisedRms = VoiceprintManager.computePcmRms(denoisedPcm)
-                    val gtcrnDroppedToSilence = SherpaOnnxAudioEngine.hasDenoiser() && denoisedRms < 18.0
-                    val evalPcm = if (SherpaOnnxAudioEngine.hasDenoiser() && denoisedRms >= 18.0) denoisedPcm else rawPcm
-
-                    // 2. Pre-dispatch human-voice periodicity check (never bypassed by Vosk noise hallucinations)
-                    if (!forceForwardForChallenge && (gtcrnDroppedToSilence || !VoiceprintManager.hasHumanSpeechActivity(evalPcm))) {
+                    // Pre-dispatch human-voice periodicity check (never bypassed by Vosk noise hallucinations)
+                    if (!forceForwardForChallenge && !VoiceprintManager.hasHumanSpeechActivity(rawPcm)) {
                         JarvisLogStore.log(
                             "VOICE_LOCK",
-                            "Ignored non-speech ambient buffer dur=${capturedMs}ms peak=${clipPeakRms.toInt()} cleanRms=${denoisedRms.toInt()} vosk='$voskText'"
+                            "Ignored non-speech ambient buffer dur=${capturedMs}ms peak=${clipPeakRms.toInt()} band=${clipPeakBandRms.toInt()} vosk='$voskText'"
                         )
                         continue
                     }
 
-                    // 3. Offline Zipformer Wake-Word check ("Jarvis" / "Hey Jarvis") + 12s Follow-Up window
-                    val wakeTag = SherpaOnnxAudioEngine.detectWakeWordPcm16(evalPcm)
-                        ?: if (voskText.contains("jarvis", ignoreCase = true)) "@VOSK_JARVIS" else null
-                    val nowWakeMs = System.currentTimeMillis()
-                    if (wakeTag != null) {
-                        wakeSessionUntilMs = nowWakeMs + 12_000L
-                    }
-                    val wakeAllowed = !VoiceprintManager.isWakeWordOnly(appContext) ||
-                        forceForwardForChallenge ||
-                        wakeTag != null ||
-                        nowWakeMs <= wakeSessionUntilMs
-                    if (!wakeAllowed) {
-                        JarvisLogStore.log(
-                            "WAKE_GUARD",
-                            "Ignored outside speech without 'Jarvis' wake-word dur=${capturedMs}ms route=${micSession.routeKind} vosk='$voskText'"
-                        )
-                        continue
-                    }
-
-                    // Only re-run slow CPU Vosk pass if both Neural and Acoustic profiles are absent
+                    // Only re-run slow CPU Vosk pass if Acoustic profile is absent (legacy v1.3.6 enrollment)
                     if (!VoiceprintManager.hasAcousticProfile(appContext) &&
-                        !VoiceprintManager.hasNeuralProfile(appContext) &&
                         (spkVec == null || spkFrames < 50) && capturedActiveMs >= 480L
                     ) {
-                        val (denseText, denseVec, denseFrames) = extractDenseSpkFallback(recognizer, evalPcm, bandFloorRms)
+                        val (denseText, denseVec, denseFrames) = extractDenseSpkFallback(recognizer, rawPcm, bandFloorRms)
                         if (denseVec != null && denseVec.isNotEmpty() && denseFrames > spkFrames) {
                             spkVec = denseVec
                             spkFrames = denseFrames
@@ -1193,17 +1067,12 @@ class PassiveVoiceCaptureEngine(
                         }
                     }
 
-                    // 4. Deep Neural 3D-Speaker CAM++ + Acoustic verification on GTCRN-cleaned audio
-                    val neuralVec = if (VoiceprintManager.isLockActive(appContext)) {
-                        SherpaOnnxAudioEngine.extractSpeakerEmbeddingPcm16(evalPcm)
-                    } else null
                     val verification = VoiceprintManager.verifySpeaker(
                         context = appContext,
                         spkVector = spkVec,
                         spkFrames = spkFrames,
-                        pcmBytes = evalPcm,
-                        isMediaPlaying = isMediaPlaying,
-                        neuralVector = neuralVec
+                        pcmBytes = rawPcm,
+                        isMediaPlaying = isMediaPlaying
                     )
 
                     val nowDispatchMs = System.currentTimeMillis()
@@ -1233,11 +1102,11 @@ class PassiveVoiceCaptureEngine(
                         lastRejectForwardMs = nowDispatchMs
                     }
 
-                    val sttPcm = VoiceprintManager.normalizeSoftSpeechPcm(evalPcm)
+                    val sttPcm = VoiceprintManager.normalizeSoftSpeechPcm(rawPcm)
                     val wavBytes = VoiceprintManager.pcm16ToWav(sttPcm, SAMPLE_RATE)
                     JarvisLogStore.log(
                         "VOICE_CAPTURE",
-                        "Forward tier=${verification.tier} (${verification.reason}) sim=${"%.2f".format(verification.similarity)} dur=${capturedMs}ms wav=${wavBytes.size / 1024}KB route=${micSession.routeKind} gtcrn=${SherpaOnnxAudioEngine.hasDenoiser()} wake=${wakeTag ?: "direct"} media=$isMediaPlaying inCall=$isInCallNow vosk='$voskText'"
+                        "Forward tier=${verification.tier} (${verification.reason}) sim=${"%.2f".format(verification.similarity)} dur=${capturedMs}ms wav=${wavBytes.size / 1024}KB media=$isMediaPlaying inCall=$isInCallNow vosk='$voskText'"
                     )
 
                     // Gate duplicate dispatches while AudioRecord stays warm in memory (0ms reopen latency!)
@@ -1248,7 +1117,7 @@ class PassiveVoiceCaptureEngine(
                         verification = verification,
                         durationMs = capturedMs,
                         isMediaPlaying = isMediaPlaying,
-                        rawPcm = evalPcm,
+                        rawPcm = rawPcm,
                         isInActiveCall = isInCallNow
                     )
                     onUtteranceReady(captured)
@@ -1258,11 +1127,12 @@ class PassiveVoiceCaptureEngine(
             JarvisLogStore.log("VOICE_ENGINE_WARN", "Passive capture interrupted: ${e.message}")
         } finally {
             captureActive = false
-            if (exitedDueToZeroMute && micSession.scoActivated) {
-                HeadsetMicRouter.reportScoFailureCooldown()
+            try {
+                if (audioRecord.recordingState == AudioRecord.RECORDSTATE_RECORDING) audioRecord.stop()
+            } catch (_: Exception) {
             }
             try { aec?.release() } catch (_: Exception) {}
-            HeadsetMicRouter.closeSession(audioManager, micSession)
+            try { audioRecord.release() } catch (_: Exception) {}
         }
         return exitedDueToZeroMute
     }

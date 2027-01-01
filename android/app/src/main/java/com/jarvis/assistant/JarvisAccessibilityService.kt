@@ -101,15 +101,13 @@ class JarvisAccessibilityService : AccessibilityService() {
         if (event == null) return
         val pkg = event.packageName?.toString() ?: ""
 
-        // 0. Instant Banking & Password Shield: exit BEFORE reading/logging any UI text
-        if (com.jarvis.assistant.security.BankingProtectionManager.isBankingApp(this, pkg)) {
-            if (event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
+        // 0. Instant Banking App Protection Shield (PhonePe, Paytm, Google Pay, etc.)
+        if (event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
+            if (com.jarvis.assistant.security.BankingProtectionManager.isBankingApp(pkg)) {
                 com.jarvis.assistant.security.BankingProtectionManager.onPackageOpened(this, pkg)
+                return
             }
-            return
         }
-        val isPasswordInput = event.isPassword || try { event.source?.isPassword == true } catch (_: Exception) { false }
-        if (isPasswordInput) return
 
         // 1. 24/7 Screen Focus Recording
         if (event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {

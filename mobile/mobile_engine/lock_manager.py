@@ -45,9 +45,7 @@ class LockScreenManager:
         4. Presses Enter (Keyevent 66)
         """
         device_cfg = self.settings.get("device", {})
-        target_pin = pin or os.getenv("PHONE_PIN") or device_cfg.get("default_pin")
-        if not target_pin:
-            return {"success": False, "message": "PHONE_PIN not configured; set PHONE_PIN explicitly."}
+        target_pin = pin or os.getenv("PHONE_PIN") or device_cfg.get("default_pin", "1234")
         # Query live physical screen resolution
         w, h = self.ac.get_screen_size()
         cx = w // 2

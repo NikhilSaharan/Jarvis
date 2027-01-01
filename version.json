@@ -1,6 +1,6 @@
 {
-  "versionCode": 34,
-  "versionName": "1.4.1",
+  "versionCode": 32,
+  "versionName": "1.3.9",
   "apkUrl": "https://github.com/NikhilSaharan/Jarvis/releases/download/latest/app-debug.apk",
-  "changelog": "Fix 2-second mic reopen loop during BT SCO cooldown, remove -24dB UNPROCESSED mic drop in favor of VOICE_RECOGNITION+GTCRN, add OnCommunicationDeviceChangedListener 1.5s BT SCO handshake + 2.7s initial zero warmup, and recalibrate SileroVAD/pitch thresholds for soft voice."
+  "changelog": "4-tap voice bandpass VAD with uncapped adaptive floors & stuck-noise bailout (fixes 5504ms missed-voice lockup), pitch-periodicity gate + safe soft-voice gain, whisper-large-v3 Hinglish auto-detect (fixes prompt/Hi bias & <|hi|> hallucinations), plus dynamic brightness, flashlight/speakerphone, incoming call, fast WhatsApp & YouTube fixes."
 }

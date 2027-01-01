@@ -66,15 +66,6 @@ class GeminiBrain(
     private val gson = Gson()
     private val jsonMediaType = "application/json; charset=utf-8".toMediaType()
 
-    private fun buildGeminiRequest(model: String, payloadJson: String): Request {
-        val url = "https://generativelanguage.googleapis.com/v1beta/models/$model:generateContent"
-        return Request.Builder()
-            .url(url)
-            .header("x-goog-api-key", apiKey)
-            .post(payloadJson.toRequestBody(jsonMediaType))
-            .build()
-    }
-
     // Strict rule: Strictly gemini-3.5-flash-lite primary, with fallback to gemini-3.1-flash-lite only.
     // Absolutely no other model is used.
     private val models = listOf(
@@ -187,6 +178,7 @@ class GeminiBrain(
 
         for (model in models) {
             try {
+                val url = "https://generativelanguage.googleapis.com/v1beta/models/$model:generateContent?key=$apiKey"
                 val payload = JsonObject().apply {
                     add("contents", JsonArray().apply { add(JsonObject().apply { add("parts", parts) }) })
                     add("generation_config", JsonObject().apply {
@@ -194,7 +186,7 @@ class GeminiBrain(
                         addProperty("response_mime_type", "application/json")
                     })
                 }
-                val req = buildGeminiRequest(model, payload.toString())
+                val req = Request.Builder().url(url).post(payload.toString().toRequestBody(jsonMediaType)).build()
                 val res = client.newCall(req).execute()
                 val body = res.body?.string() ?: ""
                 if (res.isSuccessful) {
@@ -274,6 +266,7 @@ OUTPUT ONLY RAW JSON:
 
         for (model in models) {
             try {
+                val url = "https://generativelanguage.googleapis.com/v1beta/models/$model:generateContent?key=$apiKey"
                 val payload = JsonObject().apply {
                     add("contents", JsonArray().apply { add(JsonObject().apply { add("parts", parts) }) })
                     add("generation_config", JsonObject().apply {
@@ -281,7 +274,7 @@ OUTPUT ONLY RAW JSON:
                         addProperty("response_mime_type", "application/json")
                     })
                 }
-                val req = buildGeminiRequest(model, payload.toString())
+                val req = Request.Builder().url(url).post(payload.toString().toRequestBody(jsonMediaType)).build()
                 val res = client.newCall(req).execute()
                 val body = res.body?.string() ?: ""
                 if (res.isSuccessful) {
@@ -310,6 +303,7 @@ OUTPUT ONLY RAW JSON:
         for (model in models) {
             val t0 = System.currentTimeMillis()
             try {
+                val url = "https://generativelanguage.googleapis.com/v1beta/models/$model:generateContent?key=$apiKey"
                 val requestPayload = JsonObject().apply {
                     val contents = JsonArray().apply {
                         add(JsonObject().apply {
@@ -325,7 +319,10 @@ OUTPUT ONLY RAW JSON:
                     add("generation_config", genConfig)
                 }
 
-                val request = buildGeminiRequest(model, requestPayload.toString())
+                val request = Request.Builder()
+                    .url(url)
+                    .post(requestPayload.toString().toRequestBody(jsonMediaType))
+                    .build()
 
                 val response = client.newCall(request).execute()
                 val elapsed = System.currentTimeMillis() - t0
@@ -423,6 +420,7 @@ OUTPUT ONLY RAW JSON:
             for (model in models) {
                 val t0 = System.currentTimeMillis()
                 try {
+                    val url = "https://generativelanguage.googleapis.com/v1beta/models/$model:generateContent?key=$apiKey"
                     val requestPayload = JsonObject().apply {
                         val contents = com.google.gson.JsonArray().apply {
                             add(JsonObject().apply {
@@ -441,7 +439,10 @@ OUTPUT ONLY RAW JSON:
                         add("generation_config", genConfig)
                     }
 
-                    val request = buildGeminiRequest(model, requestPayload.toString())
+                    val request = Request.Builder()
+                        .url(url)
+                        .post(requestPayload.toString().toRequestBody(jsonMediaType))
+                        .build()
 
                     val response = client.newCall(request).execute()
                     val elapsed = System.currentTimeMillis() - t0
@@ -514,6 +515,7 @@ OUTPUT ONLY RAW JSON:
         val t0 = System.currentTimeMillis()
         for (model in models) {
             try {
+                val url = "https://generativelanguage.googleapis.com/v1beta/models/$model:generateContent?key=$apiKey"
                 val requestPayload = JsonObject().apply {
                     val contents = com.google.gson.JsonArray().apply {
                         add(JsonObject().apply {
@@ -531,7 +533,10 @@ OUTPUT ONLY RAW JSON:
                     add("generation_config", genConfig)
                 }
 
-                val request = buildGeminiRequest(model, requestPayload.toString())
+                val request = Request.Builder()
+                    .url(url)
+                    .post(requestPayload.toString().toRequestBody(jsonMediaType))
+                    .build()
 
                 val response = client.newCall(request).execute()
                 val elapsed = System.currentTimeMillis() - t0
@@ -568,6 +573,7 @@ OUTPUT ONLY RAW JSON:
 
         for (model in models) {
             try {
+                val url = "https://generativelanguage.googleapis.com/v1beta/models/$model:generateContent?key=$apiKey"
                 val requestPayload = JsonObject().apply {
                     val contents = com.google.gson.JsonArray().apply {
                         add(JsonObject().apply {
@@ -580,7 +586,10 @@ OUTPUT ONLY RAW JSON:
                     add("contents", contents)
                 }
 
-                val request = buildGeminiRequest(model, requestPayload.toString())
+                val request = Request.Builder()
+                    .url(url)
+                    .post(requestPayload.toString().toRequestBody(jsonMediaType))
+                    .build()
 
                 val response = client.newCall(request).execute()
                 val body = response.body?.string() ?: ""

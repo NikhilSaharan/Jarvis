@@ -3,7 +3,6 @@ package com.jarvis.assistant.voice
 import android.content.Context
 import com.google.gson.Gson
 import com.google.gson.reflect.TypeToken
-import com.jarvis.assistant.security.SecurePrefs
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import kotlin.math.PI
@@ -32,19 +31,12 @@ object VoiceprintManager {
         REJECTED
     }
 
-    enum class EarbudMicMode(val label: String) {
-        SMART_AUTO("Smart Auto (Earbuds Mic Idle, Stereo Media)"),
-        ALWAYS_BT_SCO("Always Earbuds Mic (Heavy Traffic Mode)"),
-        PHONE_MIC_ONLY("Phone Built-in Mic Only")
-    }
-
     data class EnrollmentSample(
         val spkVector: FloatArray,
         val spkFrames: Int,
         val pitchHz: Float?,
         val acousticVector: FloatArray? = null,
-        val voicedFrames: Int = 0,
-        val neuralVector: FloatArray? = null
+        val voicedFrames: Int = 0
     )
 
     data class AcousticFeatures(
@@ -77,11 +69,6 @@ object VoiceprintManager {
     private const val KEY_ACOUSTIC_CENTROID = "voice_lock_acoustic_centroid"
     private const val KEY_ACOUSTIC_SAMPLES = "voice_lock_acoustic_samples"
     private const val KEY_ACOUSTIC_SELF_FLOOR = "voice_lock_acoustic_self_floor"
-    private const val KEY_NEURAL_CENTROID = "voice_lock_neural_centroid"
-    private const val KEY_NEURAL_SAMPLES = "voice_lock_neural_samples"
-    private const val KEY_NEURAL_SELF_FLOOR = "voice_lock_neural_self_floor"
-    private const val KEY_EARBUD_MIC_MODE = "voice_earbud_mic_mode"
-    private const val KEY_WAKE_WORD_ONLY = "voice_wake_word_only"
 
     private const val MEL_BANDS = 24
     private const val FFT_SIZE = 512
@@ -93,16 +80,11 @@ object VoiceprintManager {
     private var cachedLoaded = false
     private var cachedEnabled = true
     private var cachedSensitivity = Sensitivity.BALANCED
-    private var cachedEarbudMicMode = EarbudMicMode.SMART_AUTO
-    private var cachedWakeWordOnly = false
     private var cachedCentroid: FloatArray? = null
     private var cachedSamples: List<FloatArray> = emptyList()
     private var cachedAcousticCentroid: FloatArray? = null
     private var cachedAcousticSamples: List<FloatArray> = emptyList()
     private var cachedAcousticSelfFloor: Float = 0f
-    private var cachedNeuralCentroid: FloatArray? = null
-    private var cachedNeuralSamples: List<FloatArray> = emptyList()
-    private var cachedNeuralSelfFloor: Float = 0f
     private var cachedMedianF0: Float = 0f
     private var cachedMinF0: Float = 0f
     private var cachedMaxF0: Float = 0f
@@ -120,21 +102,12 @@ object VoiceprintManager {
             } catch (_: Exception) {
                 Sensitivity.BALANCED
             }
-            cachedEarbudMicMode = try {
-                EarbudMicMode.valueOf(prefs.getString(KEY_EARBUD_MIC_MODE, EarbudMicMode.SMART_AUTO.name) ?: EarbudMicMode.SMART_AUTO.name)
-            } catch (_: Exception) {
-                EarbudMicMode.SMART_AUTO
-            }
-            cachedWakeWordOnly = prefs.getBoolean(KEY_WAKE_WORD_ONLY, false)
             cachedAcousticSelfFloor = prefs.getFloat(KEY_ACOUSTIC_SELF_FLOOR, 0f)
-            cachedNeuralSelfFloor = prefs.getFloat(KEY_NEURAL_SELF_FLOOR, 0f)
             cachedMedianF0 = prefs.getFloat(KEY_MEDIAN_F0, 0f)
             cachedMinF0 = prefs.getFloat(KEY_MIN_F0, 0f)
             cachedMaxF0 = prefs.getFloat(KEY_MAX_F0, 0f)
             cachedSelfFloor = prefs.getFloat(KEY_SELF_FLOOR, 0f)
-            SecurePrefs.migrateStringKeyFromPlaintext(context, PREFS_NAME, "jarvis_secret_vault", KEY_SECRET_CODE)
-            cachedSecretCode = SecurePrefs.getPrefs(context, "jarvis_secret_vault")
-                .getString(KEY_SECRET_CODE, "")?.trim().orEmpty()
+            cachedSecretCode = prefs.getString(KEY_SECRET_CODE, "")?.trim().orEmpty()
 
             val centroidJson = prefs.getString(KEY_CENTROID, null)
             cachedCentroid = if (!centroidJson.isNullOrBlank()) {
@@ -176,26 +149,6 @@ object VoiceprintManager {
                 }
             } else emptyList()
 
-            val neuralCentroidJson = prefs.getString(KEY_NEURAL_CENTROID, null)
-            cachedNeuralCentroid = if (!neuralCentroidJson.isNullOrBlank()) {
-                try {
-                    gson.fromJson(neuralCentroidJson, FloatArray::class.java)?.let { l2Normalize(it) }
-                } catch (_: Exception) {
-                    null
-                }
-            } else null
-
-            val neuralSamplesJson = prefs.getString(KEY_NEURAL_SAMPLES, null)
-            cachedNeuralSamples = if (!neuralSamplesJson.isNullOrBlank()) {
-                try {
-                    val type = object : TypeToken<List<FloatArray>>() {}.type
-                    val parsed: List<FloatArray>? = gson.fromJson(neuralSamplesJson, type)
-                    parsed?.map { l2Normalize(it) }.orEmpty()
-                } catch (_: Exception) {
-                    emptyList()
-                }
-            } else emptyList()
-
             cachedLoaded = true
         }
     }
@@ -204,50 +157,12 @@ object VoiceprintManager {
         ensureLoaded(context)
         val hasVosk = cachedCentroid != null && cachedCentroid!!.isNotEmpty()
         val hasAcoustic = cachedAcousticCentroid != null && cachedAcousticCentroid!!.isNotEmpty()
-        val hasNeural = cachedNeuralCentroid != null && cachedNeuralCentroid!!.isNotEmpty()
-        return hasVosk || hasAcoustic || hasNeural
+        return hasVosk || hasAcoustic
     }
 
     fun hasAcousticProfile(context: Context): Boolean {
         ensureLoaded(context)
         return cachedAcousticCentroid != null && cachedAcousticCentroid!!.isNotEmpty()
-    }
-
-    fun hasNeuralProfile(context: Context): Boolean {
-        ensureLoaded(context)
-        return cachedNeuralCentroid != null && cachedNeuralCentroid!!.isNotEmpty()
-    }
-
-    fun getEarbudMicMode(context: Context): EarbudMicMode {
-        ensureLoaded(context)
-        return cachedEarbudMicMode
-    }
-
-    fun setEarbudMicMode(context: Context, mode: EarbudMicMode) {
-        ensureLoaded(context)
-        synchronized(lock) {
-            cachedEarbudMicMode = mode
-            context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-                .edit()
-                .putString(KEY_EARBUD_MIC_MODE, mode.name)
-                .apply()
-        }
-    }
-
-    fun isWakeWordOnly(context: Context): Boolean {
-        ensureLoaded(context)
-        return cachedWakeWordOnly
-    }
-
-    fun setWakeWordOnly(context: Context, enabled: Boolean) {
-        ensureLoaded(context)
-        synchronized(lock) {
-            cachedWakeWordOnly = enabled
-            context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-                .edit()
-                .putBoolean(KEY_WAKE_WORD_ONLY, enabled)
-                .apply()
-        }
     }
 
     fun hasSecretCode(context: Context): Boolean {
@@ -315,29 +230,15 @@ object VoiceprintManager {
     fun getStatusSummary(context: Context): String {
         ensureLoaded(context)
         val count = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-            .getInt(KEY_SAMPLE_COUNT, maxOf(cachedSamples.size, cachedAcousticSamples.size, cachedNeuralSamples.size))
-        val neuralTag = if (hasNeuralProfile(context)) "3D-Speaker Neural" else "Acoustic"
+            .getInt(KEY_SAMPLE_COUNT, cachedSamples.size)
+        val calPct = (cachedSelfFloor * 100f).toInt()
         val codeState = if (cachedSecretCode.isNotBlank()) "Secret Code SET" else "No Secret Code"
         return when {
-            !isEnrolled(context) -> "OFF (Voice Not Trained)"
-            !cachedEnabled -> "PAUSED ($count samples • $neuralTag)"
-            else -> "ACTIVE • ${cachedSensitivity.label} ($neuralTag • $codeState)"
+            cachedCentroid == null -> "OFF (Voice Not Trained)"
+            !cachedEnabled -> "PAUSED ($count samples • $codeState)"
+            calPct > 0 -> "ACTIVE • ${cachedSensitivity.label} (Base: $calPct% • $codeState)"
+            else -> "ACTIVE • ${cachedSensitivity.label} ($count samples • $codeState)"
         }
-    }
-
-    private fun normalizeAndComputeCentroid(rawVectors: List<FloatArray>): Triple<List<FloatArray>, FloatArray?, Float> {
-        val valid = rawVectors.filter { it.isNotEmpty() }
-        val dim = valid.firstOrNull()?.size ?: 0
-        if (dim == 0) return Triple(emptyList(), null, 0f)
-        val normalized = valid.filter { it.size == dim }.map { l2Normalize(it) }
-        if (normalized.isEmpty()) return Triple(emptyList(), null, 0f)
-        val sum = FloatArray(dim)
-        for (vec in normalized) {
-            for (i in 0 until dim) sum[i] += vec[i]
-        }
-        val centroid = l2Normalize(sum)
-        val selfFloor = computeLeaveOneOutFloor(normalized)
-        return Triple(normalized, centroid, selfFloor)
     }
 
     fun saveEnrollment(
@@ -348,14 +249,38 @@ object VoiceprintManager {
         val cleanSecret = secretCode.trim()
         if (samples.isEmpty() || cleanSecret.isBlank()) return false
 
-        val (normalizedVoskSamples, voskCentroid, selfFloor) =
-            normalizeAndComputeCentroid(samples.map { it.spkVector })
-        val (normalizedAcSamples, acCentroid, acSelfFloor) =
-            normalizeAndComputeCentroid(samples.mapNotNull { it.acousticVector })
-        val (normalizedNeuralSamples, neuralCentroid, neuralSelfFloor) =
-            normalizeAndComputeCentroid(samples.mapNotNull { it.neuralVector })
+        val voskValid = samples.filter { it.spkVector.isNotEmpty() }
+        val voskDim = voskValid.firstOrNull()?.spkVector?.size ?: 0
+        val normalizedVoskSamples = if (voskDim > 0) {
+            voskValid.filter { it.spkVector.size == voskDim }.map { l2Normalize(it.spkVector) }
+        } else emptyList()
 
-        if (voskCentroid == null && acCentroid == null && neuralCentroid == null) return false
+        val voskCentroid = if (normalizedVoskSamples.isNotEmpty()) {
+            val sum = FloatArray(voskDim)
+            for (vec in normalizedVoskSamples) {
+                for (i in 0 until voskDim) sum[i] += vec[i]
+            }
+            l2Normalize(sum)
+        } else null
+
+        val selfFloor = computeLeaveOneOutFloor(normalizedVoskSamples)
+
+        val acousticValid = samples.mapNotNull { it.acousticVector }.filter { it.isNotEmpty() }
+        val acDim = acousticValid.firstOrNull()?.size ?: 0
+        val normalizedAcSamples = if (acDim > 0) {
+            acousticValid.filter { it.size == acDim }.map { l2Normalize(it) }
+        } else emptyList()
+
+        val acCentroid = if (normalizedAcSamples.isNotEmpty()) {
+            val sum = FloatArray(acDim)
+            for (vec in normalizedAcSamples) {
+                for (i in 0 until acDim) sum[i] += vec[i]
+            }
+            l2Normalize(sum)
+        } else null
+
+        val acSelfFloor = computeLeaveOneOutFloor(normalizedAcSamples)
+        if (voskCentroid == null && acCentroid == null) return false
 
         val pitches = samples.mapNotNull { it.pitchHz }.filter { it in 60f..380f }.sorted()
         val medianPitch = if (pitches.isNotEmpty()) pitches[pitches.size / 2] else 0f
@@ -370,9 +295,6 @@ object VoiceprintManager {
             cachedAcousticCentroid = acCentroid
             cachedAcousticSamples = normalizedAcSamples
             cachedAcousticSelfFloor = acSelfFloor
-            cachedNeuralCentroid = neuralCentroid
-            cachedNeuralSamples = normalizedNeuralSamples
-            cachedNeuralSelfFloor = neuralSelfFloor
             cachedMedianF0 = medianPitch
             cachedMinF0 = minPitch
             cachedMaxF0 = maxPitch
@@ -387,19 +309,13 @@ object VoiceprintManager {
                 .putFloat(KEY_MAX_F0, maxPitch)
                 .putFloat(KEY_SELF_FLOOR, selfFloor)
                 .putFloat(KEY_ACOUSTIC_SELF_FLOOR, acSelfFloor)
-                .putFloat(KEY_NEURAL_SELF_FLOOR, neuralSelfFloor)
-                .putInt(KEY_SAMPLE_COUNT, maxOf(normalizedAcSamples.size, normalizedVoskSamples.size, normalizedNeuralSamples.size))
+                .putInt(KEY_SAMPLE_COUNT, maxOf(normalizedAcSamples.size, normalizedVoskSamples.size))
                 .putString(KEY_CENTROID, voskCentroid?.let { gson.toJson(it) })
                 .putString(KEY_SAMPLES, gson.toJson(normalizedVoskSamples))
                 .putString(KEY_ACOUSTIC_CENTROID, acCentroid?.let { gson.toJson(it) })
                 .putString(KEY_ACOUSTIC_SAMPLES, gson.toJson(normalizedAcSamples))
-                .putString(KEY_NEURAL_CENTROID, neuralCentroid?.let { gson.toJson(it) })
-                .putString(KEY_NEURAL_SAMPLES, gson.toJson(normalizedNeuralSamples))
-                .commit()
-            SecurePrefs.getPrefs(context, "jarvis_secret_vault")
-                .edit()
                 .putString(KEY_SECRET_CODE, cleanSecret)
-                .apply()
+                .commit()
         }
         return true
     }
@@ -435,8 +351,16 @@ object VoiceprintManager {
 
         synchronized(lock) {
             if (cachedAcousticSamples.size >= 6) return
-            val (updatedSamples, newCentroid, newFloor) =
-                normalizeAndComputeCentroid((cachedAcousticSamples + l2Normalize(feat.vector)).takeLast(6))
+            val updatedSamples = (cachedAcousticSamples + l2Normalize(feat.vector)).takeLast(6)
+            val dim = updatedSamples.first().size
+            val sum = FloatArray(dim)
+            for (v in updatedSamples) {
+                if (v.size == dim) {
+                    for (i in 0 until dim) sum[i] += v[i]
+                }
+            }
+            val newCentroid = l2Normalize(sum)
+            val newFloor = computeLeaveOneOutFloor(updatedSamples)
             cachedAcousticSamples = updatedSamples
             cachedAcousticCentroid = newCentroid
             cachedAcousticSelfFloor = newFloor
@@ -450,35 +374,6 @@ object VoiceprintManager {
         }
     }
 
-    /**
-     * Auto-populates the 3D-Speaker CAM++ neural voiceprint from trusted owner utterances
-     * so existing enrollments seamlessly gain crowd/traffic-proof neural verification.
-     */
-    fun learnOwnerNeuralSample(context: Context, pcmBytes: ByteArray, precomputedNeural: FloatArray? = null) {
-        if (pcmBytes.size < 8_000 && precomputedNeural == null) return
-        ensureLoaded(context)
-        if (!cachedEnabled || !isEnrolled(context)) return
-
-        val emb = precomputedNeural ?: SherpaOnnxAudioEngine.extractSpeakerEmbeddingPcm16(pcmBytes) ?: return
-        if (emb.isEmpty()) return
-
-        synchronized(lock) {
-            if (cachedNeuralSamples.size >= 6) return
-            val (updatedSamples, newCentroid, newFloor) =
-                normalizeAndComputeCentroid((cachedNeuralSamples + l2Normalize(emb)).takeLast(6))
-            cachedNeuralSamples = updatedSamples
-            cachedNeuralCentroid = newCentroid
-            cachedNeuralSelfFloor = newFloor
-
-            context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-                .edit()
-                .putString(KEY_NEURAL_CENTROID, gson.toJson(newCentroid))
-                .putString(KEY_NEURAL_SAMPLES, gson.toJson(updatedSamples))
-                .putFloat(KEY_NEURAL_SELF_FLOOR, newFloor)
-                .apply()
-        }
-    }
-
     fun clearEnrollment(context: Context) {
         synchronized(lock) {
             cachedLoaded = true
@@ -487,9 +382,6 @@ object VoiceprintManager {
             cachedAcousticCentroid = null
             cachedAcousticSamples = emptyList()
             cachedAcousticSelfFloor = 0f
-            cachedNeuralCentroid = null
-            cachedNeuralSamples = emptyList()
-            cachedNeuralSelfFloor = 0f
             cachedMedianF0 = 0f
             cachedMinF0 = 0f
             cachedMaxF0 = 0f
@@ -502,9 +394,6 @@ object VoiceprintManager {
                 .remove(KEY_ACOUSTIC_CENTROID)
                 .remove(KEY_ACOUSTIC_SAMPLES)
                 .remove(KEY_ACOUSTIC_SELF_FLOOR)
-                .remove(KEY_NEURAL_CENTROID)
-                .remove(KEY_NEURAL_SAMPLES)
-                .remove(KEY_NEURAL_SELF_FLOOR)
                 .remove(KEY_MEDIAN_F0)
                 .remove(KEY_MIN_F0)
                 .remove(KEY_MAX_F0)
@@ -512,10 +401,6 @@ object VoiceprintManager {
                 .remove(KEY_SAMPLE_COUNT)
                 .remove(KEY_SECRET_CODE)
                 .commit()
-            SecurePrefs.getPrefs(context, "jarvis_secret_vault")
-                .edit()
-                .remove(KEY_SECRET_CODE)
-                .apply()
         }
     }
 
@@ -524,19 +409,12 @@ object VoiceprintManager {
         spkVector: FloatArray?,
         spkFrames: Int,
         pcmBytes: ByteArray,
-        isMediaPlaying: Boolean,
-        neuralVector: FloatArray? = null
+        isMediaPlaying: Boolean
     ): VerificationResult {
         ensureLoaded(context)
         val voskCentroid = cachedCentroid
         val acCentroid = cachedAcousticCentroid
-        val neuralCentroid = cachedNeuralCentroid
-        if (!cachedEnabled || (
-                (voskCentroid == null || voskCentroid.isEmpty()) &&
-                    (acCentroid == null || acCentroid.isEmpty()) &&
-                    (neuralCentroid == null || neuralCentroid.isEmpty())
-                )
-        ) {
+        if (!cachedEnabled || ((voskCentroid == null || voskCentroid.isEmpty()) && (acCentroid == null || acCentroid.isEmpty()))) {
             return VerificationResult(
                 tier = MatchTier.TRUSTED,
                 allowed = true,
@@ -544,7 +422,7 @@ object VoiceprintManager {
                 acceptThreshold = 0f,
                 spkFrames = spkFrames,
                 detectedPitchHz = null,
-                reason = if (voskCentroid == null && acCentroid == null && neuralCentroid == null) "voice_lock_untrained" else "voice_lock_disabled"
+                reason = if (voskCentroid == null && acCentroid == null) "voice_lock_untrained" else "voice_lock_disabled"
             )
         }
 
@@ -579,17 +457,8 @@ object VoiceprintManager {
             voskScore = (0.65f * vCentSim) + (0.35f * bestVSamples)
         }
 
-        // 3. 3D-Speaker CAM++ deep neural speaker score (strongest in street traffic / crowd)
-        var neuralScore: Float? = null
-        if (neuralCentroid != null && neuralCentroid.isNotEmpty() && neuralVector != null && neuralVector.size == neuralCentroid.size) {
-            val nNorm = l2Normalize(neuralVector)
-            val nCentSim = cosineSimilarity(nNorm, neuralCentroid)
-            val bestNSample = cachedNeuralSamples.maxOfOrNull { cosineSimilarity(nNorm, it) } ?: nCentSim
-            neuralScore = (0.60f * nCentSim) + (0.40f * bestNSample)
-        }
-
-        // If NEITHER neural nor acoustic nor Vosk produced a usable vector:
-        if (neuralScore == null && acousticScore == null && voskScore == null) {
+        // If NEITHER acoustic nor Vosk produced a usable vector:
+        if (acousticScore == null && voskScore == null) {
             // Backward compatibility: legacy enrollment without acousticCentroid yet when Vosk returned frames=0 on Hindi
             if (acCentroid == null && pcmBytes.size >= 8_000 && pitchInOwnerBand && cachedSecretCode.isNotBlank()) {
                 return VerificationResult(
@@ -614,16 +483,6 @@ object VoiceprintManager {
         }
 
         // Compute dynamic threshold suited for active feature source
-        val neuralBase = when (cachedSensitivity) {
-            Sensitivity.RELAXED -> 0.39f
-            Sensitivity.BALANCED -> 0.47f
-            Sensitivity.STRICT -> 0.56f
-        }
-        val calibratedNeuralFloor = if (cachedNeuralSelfFloor > 0f) {
-            (cachedNeuralSelfFloor - (cachedSensitivity.selfMargin * 0.90f)).coerceIn(0.38f, 0.72f)
-        } else 0f
-        val neuralAcceptThr = maxOf(neuralBase, calibratedNeuralFloor)
-
         val acBase = when (cachedSensitivity) {
             Sensitivity.RELAXED -> 0.58f
             Sensitivity.BALANCED -> 0.65f
@@ -640,11 +499,6 @@ object VoiceprintManager {
         val voskAcceptThr = maxOf(cachedSensitivity.baseThreshold, voskCalibratedFloor)
 
         val (effectiveScore, acceptThreshold, scoreTag) = when {
-            neuralScore != null -> {
-                val fused = if (acousticScore != null) (0.72f * neuralScore) + (0.28f * acousticScore) else neuralScore
-                val fusedThr = if (acousticScore != null) (0.72f * neuralAcceptThr) + (0.28f * acAcceptThr) else neuralAcceptThr
-                Triple(fused, fusedThr, "3dspeaker(n=${"%.2f".format(neuralScore)},ac=${acousticScore?.let { "%.2f".format(it) } ?: "-"})")
-            }
             acousticScore != null && voskScore != null -> {
                 // Favor clear match without penalizing Hindi words where English Vosk scored low
                 val blended = maxOf(acousticScore, (0.60f * acousticScore) + (0.40f * voskScore))
@@ -951,7 +805,7 @@ object VoiceprintManager {
         if (sampleCount < 640) return false
         val shorts = ShortArray(sampleCount)
         ByteBuffer.wrap(pcmBytes).order(ByteOrder.LITTLE_ENDIAN).asShortBuffer().get(shorts)
-        val frameF0s = extractPitchF0s(shorts, minRms = 85.0, minCorr = 0.42)
+        val frameF0s = extractPitchF0s(shorts, minRms = 195.0, minCorr = 0.44)
         return frameF0s.size >= 2
     }
 
@@ -1049,9 +903,9 @@ object VoiceprintManager {
             val a = kotlin.math.abs(s.toInt())
             if (a > maxAbs) maxAbs = a
         }
-        // Only boost verified voiced soft speech (peak 600..8500); never amplify unvoiced static/noise
-        if (maxAbs !in 600..8500) return pcmBytes
-        if (extractPitchF0s(shorts, minRms = 85.0, minCorr = 0.42).size < 2) return pcmBytes
+        // Only boost verified voiced soft speech (peak 900..7500); never amplify unvoiced static/noise
+        if (maxAbs !in 900..7500) return pcmBytes
+        if (extractPitchF0s(shorts, minRms = 195.0, minCorr = 0.44).size < 2) return pcmBytes
         val gain = (11000.0 / maxAbs.toDouble()).coerceIn(1.15, 2.2)
         val out = ByteArray(pcmBytes.size)
         val outBuf = ByteBuffer.wrap(out).order(ByteOrder.LITTLE_ENDIAN).asShortBuffer()

@@ -55,12 +55,10 @@ class JarvisOrchestrator:
         3. Executes all resulting tool calls on Windows OS
         4. Speaks out the response through ElevenLabs Voice
         """
-        import datetime
-        telemetry = self.win_ctrl.get_system_telemetry()
         context = {
-            "current_time": datetime.datetime.now().isoformat(),
+            "current_time": self.win_ctrl.get_system_telemetry().get("active_window"),
             "state": self.state.current_state.value,
-            "telemetry": telemetry
+            "telemetry": self.win_ctrl.get_system_telemetry()
         }
 
         # Step 1: Cognitive Processing with Gemini 3.1 Flash Lite
