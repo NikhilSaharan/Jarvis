@@ -34,12 +34,21 @@ jobs:
         with:
           gradle-version: '8.4'
 
-      - name: Build Debug APK
+      - name: Verify (Unit Tests, Lint & Debug APK)
         working-directory: ./android
         env:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
-        run: gradle assembleDebug --stacktrace --no-daemon --no-build-cache --max-workers=2
+          LOKI_URL: ${{ secrets.LOKI_URL }}
+          LOKI_USER: ${{ secrets.LOKI_USER }}
+          LOKI_TOKEN: ${{ secrets.LOKI_TOKEN }}
+        run: |
+          chmod +x ../scripts/verify.sh
+          if [ -x "./gradlew" ]; then
+            ./gradlew testDebugUnitTest lintDebug assembleDebug --stacktrace --no-daemon --max-workers=2
+          else
+            gradle testDebugUnitTest lintDebug assembleDebug --stacktrace --no-daemon --max-workers=2
+          fi
 
       - name: Upload Debug APK Artifact
         uses: actions/upload-artifact@v4

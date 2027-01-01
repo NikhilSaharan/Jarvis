@@ -14,4 +14,9 @@ android/app/build
 *.env
 local.properties
 android/local.properties
+@AutomationLog.txt
+android/app/libs/*.aar
+android/app/src/main/assets/sherpa/
+*.jks
+*.keystore
 

@@ -46,8 +46,8 @@ android {
         applicationId = "com.jarvis.assistant"
         minSdk = 26
         targetSdk = 34
-        versionCode = 35
-        versionName = "1.3.10"
+        versionCode = 36
+        versionName = "1.3.11"
 
         ndk {
             abiFilters += listOf("armeabi-v7a", "arm64-v8a", "x86_64")
@@ -59,6 +59,13 @@ android {
         buildConfigField("String", "GEMINI_API_KEY", "\"$apiKey\"")
         val groqKey = getConfigSecret("GROQ_API_KEY")
         buildConfigField("String", "GROQ_API_KEY", "\"$groqKey\"")
+        // Optional Grafana Loki credentials (keep empty in git/public CI; configure in-app or local.properties)
+        val lokiUrl = getConfigSecret("LOKI_URL")
+        val lokiUser = getConfigSecret("LOKI_USER")
+        val lokiToken = getConfigSecret("LOKI_TOKEN")
+        buildConfigField("String", "LOKI_URL", "\"$lokiUrl\"")
+        buildConfigField("String", "LOKI_USER", "\"$lokiUser\"")
+        buildConfigField("String", "LOKI_TOKEN", "\"$lokiToken\"")
     }
 
     signingConfigs {
@@ -103,6 +110,12 @@ android {
         buildConfig = true
     }
 
+    testOptions {
+        unitTests {
+            isIncludeAndroidResources = true
+        }
+    }
+
     lint {
         abortOnError = false
         checkReleaseBuilds = false
@@ -125,4 +138,11 @@ dependencies {
     // Offline low-power wake-word detection ("Jarvis") without stealing Audio Focus from Hotstar/Reels
     implementation("net.java.dev.jna:jna:5.18.1@aar")
     implementation("com.alphacephei:vosk-android:0.3.75@aar")
+
+    // Unit Testing (Phase 0 safety net)
+    testImplementation("junit:junit:4.13.2")
+    testImplementation("io.mockk:mockk:1.13.10")
+    testImplementation("org.robolectric:robolectric:4.12.2")
+    testImplementation("org.jetbrains.kotlinx:kotlinx-coroutines-test:1.7.3")
+    testImplementation("com.squareup.okhttp3:mockwebserver:4.12.0")
 }

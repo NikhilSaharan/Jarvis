@@ -198,6 +198,19 @@
             android:textStyle="bold" />
 
         <Button
+            android:id="@+id/btnGrafanaConfig"
+            android:layout_width="wrap_content"
+            android:layout_height="32dp"
+            android:text="Grafana"
+            android:textSize="10sp"
+            android:textColor="@color/jarvis_dark_bg"
+            android:backgroundTint="@color/jarvis_gold"
+            android:paddingStart="8dp"
+            android:paddingEnd="8dp"
+            android:minHeight="0dp"
+            android:layout_marginEnd="5dp" />
+
+        <Button
             android:id="@+id/btnDownloadLogs"
             android:layout_width="wrap_content"
             android:layout_height="32dp"

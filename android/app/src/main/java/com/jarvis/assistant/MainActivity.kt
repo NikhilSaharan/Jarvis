@@ -39,6 +39,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
+import com.jarvis.assistant.debug.GrafanaLokiLogSink
 import com.jarvis.assistant.debug.JarvisLogStore
 import com.jarvis.assistant.engine.JarvisCommandExecutor
 import com.jarvis.assistant.memory.JarvisMemoryManager
@@ -83,6 +84,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var btnTalk: Button
     private lateinit var etCommandInput: EditText
     private lateinit var btnSendCommand: Button
+    private lateinit var btnGrafanaConfig: Button
     private lateinit var btnDownloadLogs: Button
     private lateinit var btnCopyLogs: Button
     private lateinit var btnClearLogs: Button
@@ -193,6 +195,7 @@ class MainActivity : AppCompatActivity() {
         btnTalk = findViewById(R.id.btnTalk)
         etCommandInput = findViewById(R.id.etCommandInput)
         btnSendCommand = findViewById(R.id.btnSendCommand)
+        btnGrafanaConfig = findViewById(R.id.btnGrafanaConfig)
         btnDownloadLogs = findViewById(R.id.btnDownloadLogs)
         btnCopyLogs = findViewById(R.id.btnCopyLogs)
         btnClearLogs = findViewById(R.id.btnClearLogs)
@@ -333,9 +336,13 @@ class MainActivity : AppCompatActivity() {
                 commandExecutor.executeUserCommand(
                     userText = cmd,
                     sourceTag = "USER_UI",
-                    onLogLine = { line -> sendRemoteLog("User (Text): \"$line\"") }
+                    onLogLine = { line -> JarvisLogStore.log("USER_UI", "User (Text): \"$line\"") }
                 )
             }
+        }
+
+        btnGrafanaConfig.setOnClickListener {
+            showGrafanaLokiDialog()
         }
 
         btnDownloadLogs.setOnClickListener {
@@ -1467,7 +1474,110 @@ class MainActivity : AppCompatActivity() {
             else -> "CORE"
         }
         JarvisLogStore.log(category, message)
-        sendRemoteLog(logLine)
+    }
+
+    private fun showGrafanaLokiDialog() {
+        val current = GrafanaLokiLogSink.getConfig(this)
+        val container = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(48, 24, 48, 12)
+        }
+        val cbEnabled = CheckBox(this).apply {
+            text = "Enable Grafana Loki Live Log Shipping"
+            isChecked = current.enabled
+        }
+        container.addView(cbEnabled)
+
+        container.addView(TextView(this).apply {
+            text = "\nLoki URL (e.g. https://logs-prod-xxx.grafana.net):"
+            textSize = 12f
+            setTypeface(null, Typeface.BOLD)
+        })
+        val etUrl = EditText(this).apply {
+            setText(current.url)
+            hint = "https://logs-prod-xxx.grafana.net"
+            isSingleLine = true
+        }
+        container.addView(etUrl)
+
+        container.addView(TextView(this).apply {
+            text = "\nLoki User ID:"
+            textSize = 12f
+            setTypeface(null, Typeface.BOLD)
+        })
+        val etUser = EditText(this).apply {
+            setText(current.user)
+            hint = "Grafana Loki numeric user ID"
+            isSingleLine = true
+        }
+        container.addView(etUser)
+
+        container.addView(TextView(this).apply {
+            text = "\nLoki API Token:"
+            textSize = 12f
+            setTypeface(null, Typeface.BOLD)
+        })
+        val etToken = EditText(this).apply {
+            setText(current.token)
+            hint = "glc_..."
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+            isSingleLine = true
+        }
+        container.addView(etToken)
+
+        container.addView(TextView(this).apply {
+            text = "\nEnvironment label (e.g. mobile / development):"
+            textSize = 12f
+            setTypeface(null, Typeface.BOLD)
+        })
+        val etEnv = EditText(this).apply {
+            setText(current.environment)
+            isSingleLine = true
+        }
+        container.addView(etEnv)
+
+        AlertDialog.Builder(this)
+            .setTitle("Grafana Loki Logs Setup")
+            .setMessage("Note: Personal voice/UI logs sirf apne trusted Grafana instance par hi bhejein.")
+            .setView(container)
+            .setPositiveButton("Save") { _, _ ->
+                GrafanaLokiLogSink.saveConfig(
+                    context = this,
+                    enabled = cbEnabled.isChecked,
+                    url = etUrl.text.toString(),
+                    user = etUser.text.toString(),
+                    token = etToken.text.toString(),
+                    environment = etEnv.text.toString()
+                )
+                Toast.makeText(
+                    this,
+                    if (GrafanaLokiLogSink.isEnabled()) "Grafana Loki logging ON!" else "Grafana Loki config saved (OFF).",
+                    Toast.LENGTH_SHORT
+                ).show()
+                JarvisLogStore.log("SYSTEM", "Grafana Loki config updated (enabled=${GrafanaLokiLogSink.isEnabled()}).")
+            }
+            .setNeutralButton("Send Test Log") { _, _ ->
+                val testCfg = GrafanaLokiLogSink.LokiConfig(
+                    enabled = true,
+                    url = etUrl.text.toString().trim(),
+                    user = etUser.text.toString().trim(),
+                    token = etToken.text.toString().trim(),
+                    environment = etEnv.text.toString().trim().ifBlank { "mobile" }
+                )
+                CoroutineScope(Dispatchers.IO).launch {
+                    val res = GrafanaLokiLogSink.sendTestLog(testCfg)
+                    withContext(Dispatchers.Main) {
+                        val msg = if (res.isSuccess) {
+                            "Test log Grafana Loki ko bhej diya (HTTP ${res.getOrNull()})!"
+                        } else {
+                            "Test log failed: ${res.exceptionOrNull()?.message}"
+                        }
+                        Toast.makeText(this@MainActivity, msg, Toast.LENGTH_LONG).show()
+                    }
+                }
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
     }
 
     private fun refreshLogsView() {
@@ -1481,22 +1591,6 @@ class MainActivity : AppCompatActivity() {
             }
             scrollLogs.post {
                 scrollLogs.fullScroll(ScrollView.FOCUS_DOWN)
-            }
-        }
-    }
-
-    private fun sendRemoteLog(logMessage: String) {
-        // Asynchronously post log to computer's local server (10.0.9.197:8000)
-        CoroutineScope(Dispatchers.IO).launch {
-            try {
-                val mediaType = "text/plain; charset=utf-8".toMediaType()
-                val req = Request.Builder()
-                    .url("http://10.0.9.197:8000/log")
-                    .post(logMessage.toRequestBody(mediaType))
-                    .build()
-                httpClient.newCall(req).execute().close()
-            } catch (_: Exception) {
-                // Silently ignore if laptop server is not listening
             }
         }
     }

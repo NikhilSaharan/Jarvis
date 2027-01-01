@@ -39,6 +39,7 @@ object JarvisLogStore {
 
     fun init(context: Context) {
         val appCtx = context.applicationContext
+        GrafanaLokiLogSink.init(appCtx)
         val dir = try {
             File(appCtx.filesDir, LOGS_DIR_NAME).apply { mkdirs() }
         } catch (_: Exception) {
@@ -106,6 +107,7 @@ object JarvisLogStore {
         }
         notifyListener()
         persistLineAsync(dayKey, formatted)
+        GrafanaLokiLogSink.enqueue(category, formatted, now.time)
     }
 
     fun logScreenTree(stage: String, elements: List<ScreenElement>, limit: Int = 65) {
