@@ -18,14 +18,18 @@ import java.util.concurrent.TimeUnit
 
 /**
  * Optional ultra-fast Groq AI pipeline (https://console.groq.com):
- * 1. `whisper-large-v3` (primary, full 32-layer Hinglish accuracy) -> `whisper-large-v3-turbo` (fallback), auto language detect.
- * 2. Routes using active Groq models matching project limits:
+ * 1. `whisper-large-v3-turbo` (default, faster & higher quota) -> `whisper-large-v3` (fallback),
+ *    with `language=hi` and a compact Hinglish prompt (M4, M7).
+ * 2. Routes using active Groq models with HTTP 429 Retry-After cooldown tracking:
  *    `qwen/qwen3.8-27b` (reasoning_effort=none) -> `openai/gpt-oss-20b` (low) -> `openai/gpt-oss-120b` -> `allam-2-7b` (7K RPD).
  * Falls back cleanly to GeminiBrain if unconfigured, rate-limited, or errored.
  */
 class GroqFastBrain(
     private val apiKey: String,
-    private val memoryManager: JarvisMemoryManager? = null
+    private val memoryManager: JarvisMemoryManager? = null,
+    private val baseUrl: String = DEFAULT_BASE_URL,
+    private val sttCooldownTracker: ModelCooldownTracker = ModelCooldownTracker(),
+    private val chatCooldownTracker: ModelCooldownTracker = ModelCooldownTracker()
 ) {
 
     private val client = OkHttpClient.Builder()
@@ -34,7 +38,8 @@ class GroqFastBrain(
         .readTimeout(9, TimeUnit.SECONDS)
         .build()
 
-    private val sttModels = listOf("whisper-large-v3", "whisper-large-v3-turbo")
+    private val sttModels = listOf("whisper-large-v3-turbo", "whisper-large-v3")
+    private val normalizedBaseUrl = baseUrl.trimEnd('/')
 
     private val gson = Gson()
     private val jsonMediaType = "application/json; charset=utf-8".toMediaType()
@@ -60,7 +65,7 @@ class GroqFastBrain(
         if (!isConfigured()) return
         try {
             val req = Request.Builder()
-                .url("https://api.groq.com/openai/v1/models")
+                .url("$normalizedBaseUrl/openai/v1/models")
                 .head()
                 .header("Authorization", "Bearer $apiKey")
                 .build()
@@ -83,21 +88,23 @@ class GroqFastBrain(
             return@withContext FastTranscription(false, "", 1.0f, -2.0f, 0f, 0L)
         }
         val fileBody = wavBytes.toRequestBody(wavMediaType)
-        for (sttModel in sttModels) {
+        val candidates = sttCooldownTracker.orderedAvailable(sttModels)
+        for (sttModel in candidates) {
             val t0 = System.currentTimeMillis()
             try {
-                // Omit `language` and `prompt` so Whisper auto-detects Hinglish/English/Hindi cleanly
-                // without biasing English words into Devanagari or echoing prompt tokens on quiet audio.
+                // M4: Hint Hindi + compact Hinglish prompt so commands don't drift into unrelated scripts.
                 val multipart = MultipartBody.Builder()
                     .setType(MultipartBody.FORM)
                     .addFormDataPart("model", sttModel)
                     .addFormDataPart("file", "cmd.wav", fileBody)
                     .addFormDataPart("response_format", "verbose_json")
                     .addFormDataPart("temperature", "0")
+                    .addFormDataPart("language", "hi")
+                    .addFormDataPart("prompt", HINGLISH_STT_PROMPT)
                     .build()
 
                 val req = Request.Builder()
-                    .url("https://api.groq.com/openai/v1/audio/transcriptions")
+                    .url("$normalizedBaseUrl/openai/v1/audio/transcriptions")
                     .header("Authorization", "Bearer $apiKey")
                     .post(multipart)
                     .build()
@@ -106,7 +113,12 @@ class GroqFastBrain(
                     val elapsed = System.currentTimeMillis() - t0
                     val body = res.body?.string() ?: ""
                     if (!res.isSuccessful) {
-                        JarvisLogStore.log("GROQ_ERR", "Whisper ($sttModel) HTTP ${res.code} (${elapsed}ms)")
+                        if (res.code == 429) {
+                            val cooldownMs = sttCooldownTracker.markRateLimited(sttModel, res.header("Retry-After"))
+                            safeLog("GROQ_COOLDOWN", "Whisper ($sttModel) HTTP 429 cooldown=${cooldownMs}ms (${elapsed}ms)")
+                        } else {
+                            safeLog("GROQ_ERR", "Whisper ($sttModel) HTTP ${res.code} (${elapsed}ms)")
+                        }
                         return@use null
                     }
                     val obj = gson.fromJson(body, JsonObject::class.java)
@@ -133,34 +145,24 @@ class GroqFastBrain(
                 if (result != null) return@withContext result
             } catch (e: Exception) {
                 val elapsed = System.currentTimeMillis() - t0
-                JarvisLogStore.log("GROQ_ERR", "Whisper ($sttModel) exc (${elapsed}ms): ${e.message}")
+                safeLog("GROQ_ERR", "Whisper ($sttModel) exc (${elapsed}ms): ${e.message}")
             }
         }
         FastTranscription(false, "", 1.0f, -2.0f, 0f, 0L)
     }
 
-    private fun hasInvalidSignalConfidence(
-        cleanText: String,
-        stt: FastTranscription
-    ): Boolean {
-        if (cleanText.count { it.isLetterOrDigit() } < 2) return true
-        // Structural decoder-leak & script-bleed checks (no hardcoded phrase lists)
-        if (cleanText.contains("<|")) return true
-        if (FOREIGN_HALLUCINATION_SCRIPT_REGEX.containsMatchIn(cleanText)) return true
-        val tokens = cleanText.lowercase().split(Regex("[\\s,।.!?]+")).filter { it.isNotBlank() }
-        if (tokens.size >= 4 && tokens.distinct().size == 1) return true
-
-        if (stt.noSpeechProb > 0.60f) return true
-        if (stt.avgLogProb < -0.78f) return true
-        if (stt.noSpeechProb > 0.35f && stt.avgLogProb < -0.52f) return true
-        if (stt.compressionRatio > 2.20f) return true
-        return false
+    private fun safeLog(category: String, message: String) {
+        try {
+            JarvisLogStore.log(category, message)
+        } catch (_: Throwable) {
+            // Avoid android.util.Log failure in plain JVM unit tests
+        }
     }
 
     companion object {
-        // Cyrillic, Arabic/Urdu, Japanese Kana, CJK Ideographs, Korean Hangul (Whisper noise-hallucination scripts)
-        private val FOREIGN_HALLUCINATION_SCRIPT_REGEX =
-            Regex("[\\u0400-\\u04FF\\u0600-\\u06FF\\u3040-\\u30FF\\u4E00-\\u9FFF\\uAC00-\\uD7AF]")
+        const val DEFAULT_BASE_URL = "https://api.groq.com"
+        const val HINGLISH_STT_PROMPT =
+            "Hinglish commands: reel, next reel, like karo, Instagram, WhatsApp, YouTube, volume, call"
     }
 
     private fun compactScreenSummary(raw: String): String {
@@ -170,7 +172,10 @@ class GroqFastBrain(
     }
 
     private fun callChatJson(systemPrompt: String, userMessage: String): Pair<JsonObject, Triple<String, Long, String>>? {
-        for (spec in chatModels) {
+        val specById = chatModels.associateBy { it.id }
+        val availableIds = chatCooldownTracker.orderedAvailable(chatModels.map { it.id })
+        for (modelId in availableIds) {
+            val spec = specById[modelId] ?: continue
             val forcePlainRetry = if (spec.supportsJsonFormat) booleanArrayOf(true, false) else booleanArrayOf(false)
             for (useJsonFormat in forcePlainRetry) {
                 val tLlm = System.currentTimeMillis()
@@ -200,7 +205,7 @@ class GroqFastBrain(
                         })
                     }
                     val req = Request.Builder()
-                        .url("https://api.groq.com/openai/v1/chat/completions")
+                        .url("$normalizedBaseUrl/openai/v1/chat/completions")
                         .header("Authorization", "Bearer $apiKey")
                         .post(payload.toString().toRequestBody(jsonMediaType))
                         .build()
@@ -210,7 +215,12 @@ class GroqFastBrain(
                         val llmMs = System.currentTimeMillis() - tLlm
                         val body = res.body?.string() ?: ""
                         if (!res.isSuccessful) {
-                            JarvisLogStore.log("GROQ_ERR", "${spec.id} json=$useJsonFormat HTTP ${res.code} ${body.take(160)}")
+                            if (res.code == 429) {
+                                val cooldownMs = chatCooldownTracker.markRateLimited(spec.id, res.header("Retry-After"))
+                                safeLog("GROQ_COOLDOWN", "${spec.id} HTTP 429 cooldown=${cooldownMs}ms")
+                            } else {
+                                safeLog("GROQ_ERR", "${spec.id} json=$useJsonFormat HTTP ${res.code} ${body.take(160)}")
+                            }
                             if (res.code == 400 && useJsonFormat) {
                                 continue // immediately retry same fast model without strict json_object validation
                             }
@@ -226,7 +236,7 @@ class GroqFastBrain(
                         res.close()
                     }
                 } catch (e: Exception) {
-                    JarvisLogStore.log("GROQ_ERR", "${spec.id} exc=${e.message}")
+                    safeLog("GROQ_ERR", "${spec.id} exc=${e.message}")
                     break
                 }
             }
@@ -297,12 +307,29 @@ class GroqFastBrain(
         if (!stt.ok) return@withContext null
 
         val cleanText = stt.text.trim()
-        if (cleanText.isBlank() || hasInvalidSignalConfidence(cleanText, stt)) {
-            JarvisLogStore.log(
+        val filter = TranscriptFilter.evaluate(
+            rawText = cleanText,
+            noSpeechProb = stt.noSpeechProb,
+            avgLogProb = stt.avgLogProb,
+            compressionRatio = stt.compressionRatio,
+            hasWakeWord = false
+        )
+        if (cleanText.isBlank() || !filter.accepted) {
+            safeLog(
                 "GROQ_AUDIO",
-                "stt=${stt.latencyMs}ms ignored=true noSpeech=${"%.2f".format(stt.noSpeechProb)} logProb=${"%.2f".format(stt.avgLogProb)} cr=${"%.2f".format(stt.compressionRatio)} transcript='$cleanText'"
+                "stt=${stt.latencyMs}ms ignored=true reason=${filter.reason} noSpeech=${"%.2f".format(stt.noSpeechProb)} logProb=${"%.2f".format(stt.avgLogProb)} cr=${"%.2f".format(stt.compressionRatio)} transcript='$cleanText'"
             )
-            return@withContext ActionDecision(null, null, null, "Low-confidence/non-speech audio", cleanText, shouldIgnore = true)
+            return@withContext ActionDecision(null, null, null, "Filtered: ${filter.reason}", cleanText, shouldIgnore = true)
+        }
+
+        // M7: Execute frequent commands deterministically without LLM latency or quota.
+        val localMatch = LocalCommandMatcher.match(cleanText, isInActiveCall = isInActiveCall)
+        if (localMatch != null) {
+            safeLog(
+                "GROQ_AUDIO",
+                "stt=${stt.latencyMs}ms llm=0ms total=${stt.latencyMs}ms localMatch=true ignored=false transcript='$cleanText' tool=${localMatch.toolName} args=${localMatch.toolArgs ?: emptyMap()}"
+            )
+            return@withContext localMatch
         }
 
         val livingMemory = memoryManager?.getLivingMemoryContext() ?: ""
@@ -322,9 +349,19 @@ class GroqFastBrain(
         if (!parsed.has("transcript")) parsed.addProperty("transcript", cleanText)
         val decision = parseDecisionObject(parsed, suppressSpeech = isInActiveCall)
         val totalMs = stt.latencyMs + meta.second
-        JarvisLogStore.log(
+
+        // M5: Stay quiet on empty-tool chit-chat while media is playing.
+        if (isMediaPlaying && decision.toolName == null && !decision.shouldIgnore) {
+            safeLog(
+                "GROQ_AUDIO",
+                "stt=${stt.latencyMs}ms llm=${meta.second}ms total=${totalMs}ms model=${meta.first} ignored=true reason=MEDIA_CHITCHAT transcript='${decision.transcript}'"
+            )
+            return@withContext ActionDecision(null, null, null, "Suppressed empty-tool chit-chat during media", decision.transcript, shouldIgnore = true)
+        }
+
+        safeLog(
             "GROQ_AUDIO",
-            "stt=${stt.latencyMs}ms llm=${meta.second}ms total=${totalMs}ms model=${meta.first} noSp=${"%.2f".format(stt.noSpeechProb)} lp=${"%.2f".format(stt.avgLogProb)} ignored=${decision.shouldIgnore} transcript='${decision.transcript}' tool=${decision.toolName} args=${decision.toolArgs ?: emptyMap()}"
+            "stt=${stt.latencyMs}ms llm=${meta.second}ms total=${totalMs}ms model=${meta.first} localMatch=false noSp=${"%.2f".format(stt.noSpeechProb)} lp=${"%.2f".format(stt.avgLogProb)} ignored=${decision.shouldIgnore} transcript='${decision.transcript}' tool=${decision.toolName} args=${decision.toolArgs ?: emptyMap()}"
         )
         decision
     }
@@ -342,7 +379,14 @@ class GroqFastBrain(
         if (!stt.ok) return@withContext null
 
         val cleanText = stt.text.trim()
-        if (cleanText.isBlank() || hasInvalidSignalConfidence(cleanText, stt)) {
+        val filter = TranscriptFilter.evaluate(
+            rawText = cleanText,
+            noSpeechProb = stt.noSpeechProb,
+            avgLogProb = stt.avgLogProb,
+            compressionRatio = stt.compressionRatio,
+            hasWakeWord = false
+        )
+        if (cleanText.isBlank() || !filter.accepted) {
             return@withContext GeminiBrain.UnauthorizedAudioEvaluation(false, cleanText, "")
         }
 

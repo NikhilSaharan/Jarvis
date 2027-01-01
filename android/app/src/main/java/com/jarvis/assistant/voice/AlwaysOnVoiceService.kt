@@ -45,6 +45,7 @@ class AlwaysOnVoiceService : Service() {
         const val ACTION_RESTART_WATCHDOG = "com.jarvis.assistant.RESTART_ALWAYS_ON"
         const val ACTION_PAUSE_ENROLL = "com.jarvis.assistant.ACTION_PAUSE_FOR_ENROLL"
         const val ACTION_RESUME_ENROLL = "com.jarvis.assistant.ACTION_RESUME_AFTER_ENROLL"
+        const val ACTION_RELOAD_MIC_ROUTE = "com.jarvis.assistant.ACTION_RELOAD_MIC_ROUTE"
 
         @Volatile
         var isRunning: Boolean = false
@@ -192,6 +193,16 @@ class AlwaysOnVoiceService : Service() {
             } catch (_: Exception) {
             }
         }
+
+        fun reloadAudioRoute(context: Context) {
+            val appCtx = context.applicationContext
+            if (!isEnabled(appCtx) || !isRunning) return
+            try {
+                val intent = Intent(appCtx, AlwaysOnVoiceService::class.java).setAction(ACTION_RELOAD_MIC_ROUTE)
+                appCtx.startService(intent)
+            } catch (_: Exception) {
+            }
+        }
     }
 
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -200,6 +211,7 @@ class AlwaysOnVoiceService : Service() {
     private var voiceCaptureEngine: PassiveVoiceCaptureEngine? = null
     private var wakeLock: PowerManager.WakeLock? = null
     private lateinit var audioManager: AudioManager
+    private val utteranceQueue = java.util.concurrent.ArrayBlockingQueue<PassiveVoiceCaptureEngine.CapturedUtterance>(4)
 
     @Volatile
     private var stopping = false
@@ -279,7 +291,7 @@ class AlwaysOnVoiceService : Service() {
 
         voiceCaptureEngine = PassiveVoiceCaptureEngine(
             context = this,
-            onUtteranceReady = { captured -> onVerifiedSpeechCaptured(captured) },
+            onUtteranceReady = { captured -> enqueueUtterance(captured) },
             onStatusUpdate = { state, msg ->
                 if (!executingCommand && !stopping && !pausedForEnrollment) {
                     if (state == PassiveVoiceCaptureEngine.State.LISTENING ||
@@ -290,8 +302,24 @@ class AlwaysOnVoiceService : Service() {
                         updateNotificationText(msg)
                     }
                 }
+            },
+            onInterruptRequested = {
+                mainHandler.post {
+                    speakerHelper.stop()
+                    utteranceQueue.clear()
+                    updateNotificationText("Ruk gaya Sir.")
+                }
+            },
+            onWakeWordWindowOpened = {
+                updateNotificationText("Haan Sir, boliye (7s)...")
             }
         )
+
+        MicAudioRouter.registerDeviceWatcher(this, audioManager) {
+            if (!stopping && !pausedForEnrollment) {
+                voiceCaptureEngine?.requestRecorderRestart()
+            }
+        }
 
         val filter = IntentFilter().apply {
             addAction(Intent.ACTION_SCREEN_ON)
@@ -330,6 +358,11 @@ class AlwaysOnVoiceService : Service() {
         if (action == ACTION_RESUME_ENROLL) {
             pausedForEnrollment = false
             schedulePassiveResume(300L)
+            return START_STICKY
+        }
+
+        if (action == ACTION_RELOAD_MIC_ROUTE) {
+            voiceCaptureEngine?.requestRecorderRestart()
             return START_STICKY
         }
 
@@ -457,38 +490,49 @@ class AlwaysOnVoiceService : Service() {
         voiceCaptureEngine?.startListening()
     }
 
+    private fun enqueueUtterance(captured: PassiveVoiceCaptureEngine.CapturedUtterance) {
+        if (stopping || !isEnabled(this) || pausedForEnrollment) return
+        if (!utteranceQueue.offer(captured)) {
+            utteranceQueue.poll() // drop oldest stale utterance to keep latest command responsive
+            utteranceQueue.offer(captured)
+        }
+        drainNextUtteranceIfIdle()
+    }
+
+    private fun drainNextUtteranceIfIdle() {
+        if (stopping || !isEnabled(this) || executingCommand || pausedForEnrollment) return
+        val next = utteranceQueue.poll() ?: return
+        onVerifiedSpeechCaptured(next)
+    }
+
     private fun releaseMicDispatchLock(delayMs: Long = 80L) {
         executingCommand = false
+        voiceCaptureEngine?.setDispatchInFlight(false)
         if (stopping || !isEnabled(this) || pausedForEnrollment) return
         mainHandler.postDelayed({
             if (!executingCommand && !stopping && isEnabled(this) && !pausedForEnrollment) {
-                voiceCaptureEngine?.setDispatchInFlight(false)
-                voiceCaptureEngine?.startListening()
+                if (utteranceQueue.isNotEmpty()) {
+                    drainNextUtteranceIfIdle()
+                } else {
+                    voiceCaptureEngine?.startListening()
+                }
             }
         }, delayMs)
     }
 
     private fun onVerifiedSpeechCaptured(captured: PassiveVoiceCaptureEngine.CapturedUtterance) {
         if (stopping || !isEnabled(this) || executingCommand || pausedForEnrollment) {
-            if (!executingCommand && !pausedForEnrollment) {
-                voiceCaptureEngine?.setDispatchInFlight(false)
-            }
             return
         }
 
-        val audioMode = try {
-            audioManager.mode
-        } catch (_: Exception) {
-            AudioManager.MODE_NORMAL
-        }
-        val inCallNow = audioMode == AudioManager.MODE_IN_CALL || audioMode == AudioManager.MODE_IN_COMMUNICATION
+        val inCallNow = MicAudioRouter.isRealPhoneCallActive(audioManager)
         if (inCallNow && !com.jarvis.assistant.JarvisAccessibilityService.isServiceRunning) {
-            voiceCaptureEngine?.setDispatchInFlight(false)
             schedulePassiveResume(1200L)
             return
         }
 
         executingCommand = true
+        voiceCaptureEngine?.setDispatchInFlight(true)
         mainHandler.removeCallbacks(resumeListenRunnable)
 
         // 1. Handling response to an active Secret Code verification challenge
@@ -625,6 +669,9 @@ class AlwaysOnVoiceService : Service() {
             unregisterReceiver(screenReceiver)
         } catch (_: Exception) {
         }
+        MicAudioRouter.unregisterDeviceWatcher(this)
+        MicAudioRouter.releaseRoute(audioManager)
+        utteranceQueue.clear()
         try {
             voiceCaptureEngine?.release()
         } catch (_: Exception) {

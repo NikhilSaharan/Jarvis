@@ -48,9 +48,12 @@ import com.jarvis.assistant.security.BankingProtectionManager
 import com.jarvis.assistant.security.PatternLockPadView
 import com.jarvis.assistant.update.AppUpdateManager
 import com.jarvis.assistant.voice.AlwaysOnVoiceService
+import com.jarvis.assistant.voice.MicAudioRouter
 import com.jarvis.assistant.voice.PassiveVoiceCaptureEngine
 import com.jarvis.assistant.voice.SpeakerHelper
+import com.jarvis.assistant.voice.VoiceConfig
 import com.jarvis.assistant.voice.VoiceprintManager
+import com.jarvis.assistant.voice.WakeWordDetector
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -81,6 +84,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var btnLockSetup: Button
     private lateinit var btnCheckUpdate: Button
     private lateinit var btnVoiceLock: Button
+    private lateinit var btnMicSettings: Button
     private lateinit var btnTalk: Button
     private lateinit var etCommandInput: EditText
     private lateinit var btnSendCommand: Button
@@ -192,7 +196,9 @@ class MainActivity : AppCompatActivity() {
         btnLockSetup = findViewById(R.id.btnLockSetup)
         btnCheckUpdate = findViewById(R.id.btnCheckUpdate)
         btnVoiceLock = findViewById(R.id.btnVoiceLock)
+        btnMicSettings = findViewById(R.id.btnMicSettings)
         btnTalk = findViewById(R.id.btnTalk)
+        updateMicSettingsButtonUi()
         etCommandInput = findViewById(R.id.etCommandInput)
         btnSendCommand = findViewById(R.id.btnSendCommand)
         btnGrafanaConfig = findViewById(R.id.btnGrafanaConfig)
@@ -301,6 +307,10 @@ class MainActivity : AppCompatActivity() {
 
         btnVoiceLock.setOnClickListener {
             showVoiceLockDialog()
+        }
+
+        btnMicSettings.setOnClickListener {
+            showMicSettingsDialog()
         }
 
         // Permanent Always-On 24/7 Voice Listener Start / Stop Toggle
@@ -1606,10 +1616,132 @@ class MainActivity : AppCompatActivity() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             permissions.add(Manifest.permission.ANSWER_PHONE_CALLS)
         }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            permissions.add(Manifest.permission.BLUETOOTH_CONNECT)
+        }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             permissions.add(Manifest.permission.POST_NOTIFICATIONS)
         }
         permissionLauncher.launch(permissions.toTypedArray())
+    }
+
+    private fun updateMicSettingsButtonUi() {
+        if (!::btnMicSettings.isInitialized) return
+        val inputMode = MicAudioRouter.getInputMode(this)
+        val listenMode = WakeWordDetector.getListeningMode(this)
+        val listenShort = if (listenMode == WakeWordDetector.ListeningMode.WAKE_WORD) "Wake \"Jarvis\"" else "Continuous"
+        btnMicSettings.text = "🎧 Mic: ${inputMode.prefValue} • $listenShort (${MicAudioRouter.activeDeviceLabel})"
+    }
+
+    private fun showMicSettingsDialog() {
+        val currentInput = MicAudioRouter.getInputMode(this)
+        val currentListen = WakeWordDetector.getListeningMode(this)
+        val currentCfg = VoiceConfig.load(this)
+        val btPerm = MicAudioRouter.hasBluetoothConnectPermission(this)
+
+        val container = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(48, 24, 48, 12)
+        }
+
+        container.addView(TextView(this).apply {
+            text = "Active: ${MicAudioRouter.activeDeviceLabel}\nBT Permission: ${if (btPerm) "OK" else "Missing (Settings se allow karein)"}\nCalibrated Floor: ambient=${currentCfg.ambientFloor.toInt()}, band=${currentCfg.bandFloor.toInt()}"
+            textSize = 12f
+            setPadding(0, 0, 0, 16)
+        })
+
+        container.addView(TextView(this).apply {
+            text = "1. Microphone Input Device (M1):"
+            textSize = 13f
+            setTypeface(null, Typeface.BOLD)
+        })
+        val rgInput = RadioGroup(this).apply { orientation = RadioGroup.VERTICAL }
+        val rbAuto = RadioButton(this).apply { text = MicAudioRouter.InputMode.AUTO.label; id = View.generateViewId() }
+        val rbBuds = RadioButton(this).apply { text = MicAudioRouter.InputMode.BUDS.label; id = View.generateViewId() }
+        val rbPhone = RadioButton(this).apply { text = MicAudioRouter.InputMode.PHONE.label; id = View.generateViewId() }
+        rgInput.addView(rbAuto)
+        rgInput.addView(rbBuds)
+        rgInput.addView(rbPhone)
+        when (currentInput) {
+            MicAudioRouter.InputMode.AUTO -> rbAuto.isChecked = true
+            MicAudioRouter.InputMode.BUDS -> rbBuds.isChecked = true
+            MicAudioRouter.InputMode.PHONE -> rbPhone.isChecked = true
+        }
+        container.addView(rgInput)
+
+        container.addView(TextView(this).apply {
+            text = "\n2. Listening Mode (M3):"
+            textSize = 13f
+            setTypeface(null, Typeface.BOLD)
+        })
+        val rgMode = RadioGroup(this).apply { orientation = RadioGroup.VERTICAL }
+        val rbWake = RadioButton(this).apply { text = WakeWordDetector.ListeningMode.WAKE_WORD.label; id = View.generateViewId() }
+        val rbCont = RadioButton(this).apply { text = WakeWordDetector.ListeningMode.CONTINUOUS.label; id = View.generateViewId() }
+        rgMode.addView(rbWake)
+        rgMode.addView(rbCont)
+        if (currentListen == WakeWordDetector.ListeningMode.WAKE_WORD) rbWake.isChecked = true else rbCont.isChecked = true
+        container.addView(rgMode)
+
+        AlertDialog.Builder(this)
+            .setTitle("Mic, Buds & Wake Word Settings")
+            .setMessage("Bluetooth buds connect hone par Auto mode apne aap Buds mic (BLE/SCO) use karega.")
+            .setView(container)
+            .setPositiveButton("Save") { _, _ ->
+                val chosenInput = when {
+                    rbBuds.isChecked -> MicAudioRouter.InputMode.BUDS
+                    rbPhone.isChecked -> MicAudioRouter.InputMode.PHONE
+                    else -> MicAudioRouter.InputMode.AUTO
+                }
+                val chosenListen = if (rbCont.isChecked) WakeWordDetector.ListeningMode.CONTINUOUS else WakeWordDetector.ListeningMode.WAKE_WORD
+                MicAudioRouter.setInputMode(this, chosenInput)
+                WakeWordDetector.setListeningMode(this, chosenListen)
+                AlwaysOnVoiceService.reloadAudioRoute(this)
+                updateMicSettingsButtonUi()
+                Toast.makeText(this, "Saved: ${chosenInput.prefValue} • ${chosenListen.prefValue}", Toast.LENGTH_SHORT).show()
+            }
+            .setNeutralButton("10s Calibrate") { _, _ ->
+                runMicCalibrationDialog()
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    private fun runMicCalibrationDialog() {
+        val cancelled = AtomicBoolean(false)
+        val dialog = AlertDialog.Builder(this)
+            .setTitle("10s Room Noise Calibration")
+            .setMessage("Please 10 second shaant rahein — ambient floor calibrate ho raha hai (0%)...")
+            .setNegativeButton("Cancel") { _, _ -> cancelled.set(true) }
+            .setCancelable(false)
+            .create()
+        dialog.show()
+
+        AlwaysOnVoiceService.pauseForEnrollment(this)
+        CoroutineScope(Dispatchers.IO).launch {
+            val res = PassiveVoiceCaptureEngine.calibrateAmbientFloor(
+                context = this@MainActivity,
+                durationMs = 10_000L,
+                isCancelled = { cancelled.get() },
+                onProgress = { pct ->
+                    runOnUiThread {
+                        if (dialog.isShowing) {
+                            dialog.setMessage("Please shaant rahein — calibrating ambient floor ($pct%)...")
+                        }
+                    }
+                }
+            )
+            withContext(Dispatchers.Main) {
+                if (dialog.isShowing) dialog.dismiss()
+                AlwaysOnVoiceService.resumeAfterEnrollment(this@MainActivity)
+                updateMicSettingsButtonUi()
+                if (res.isSuccess) {
+                    val (amb, band) = res.getOrThrow()
+                    Toast.makeText(this@MainActivity, "Calibrated! ambient=${amb.toInt()}, band=${band.toInt()}", Toast.LENGTH_LONG).show()
+                } else if (!cancelled.get()) {
+                    Toast.makeText(this@MainActivity, "Calibration failed: ${res.exceptionOrNull()?.message}", Toast.LENGTH_LONG).show()
+                }
+            }
+        }
     }
 
     override fun onDestroy() {

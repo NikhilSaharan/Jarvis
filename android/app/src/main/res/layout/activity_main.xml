@@ -137,6 +137,17 @@
         android:backgroundTint="@color/jarvis_card_bg"
         android:layout_marginBottom="6dp" />
 
+    <!-- Phase 2: Bluetooth Buds Input Device, Wake Word & 10s Room Calibration -->
+    <Button
+        android:id="@+id/btnMicSettings"
+        android:layout_width="match_parent"
+        android:layout_height="38dp"
+        android:text="🎧 Mic &amp; Wake Settings (Auto • Wake Word)"
+        android:textSize="11sp"
+        android:textColor="@color/white"
+        android:backgroundTint="@color/jarvis_card_bg"
+        android:layout_marginBottom="6dp" />
+
     <!-- Action Bar: Permanent 24/7 Mic Start/Stop Toggle -->
     <Button
         android:id="@+id/btnTalk"

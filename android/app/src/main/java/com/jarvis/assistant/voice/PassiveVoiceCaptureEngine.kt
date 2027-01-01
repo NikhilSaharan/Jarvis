@@ -7,6 +7,7 @@ import android.media.AudioFormat
 import android.media.AudioManager
 import android.media.AudioRecord
 import android.media.MediaRecorder
+import android.media.ToneGenerator
 import android.media.audiofx.AcousticEchoCanceler
 import android.os.Handler
 import android.os.Looper
@@ -42,7 +43,9 @@ import java.util.zip.ZipInputStream
 class PassiveVoiceCaptureEngine(
     context: Context,
     private val onUtteranceReady: (CapturedUtterance) -> Unit,
-    private val onStatusUpdate: (State, String) -> Unit
+    private val onStatusUpdate: (State, String) -> Unit,
+    private val onInterruptRequested: (() -> Unit)? = null,
+    private val onWakeWordWindowOpened: (() -> Unit)? = null
 ) {
 
     enum class State {
@@ -69,11 +72,6 @@ class PassiveVoiceCaptureEngine(
         const val SAMPLE_RATE = 16000
         private const val CHUNK_BYTES = 1024 // 32ms @ 16kHz PCM16 mono
         private const val PRE_ROLL_FRAMES = 10 // ~320ms pre-roll so starting consonants never clip
-        private const val ONSET_FRAMES_REQUIRED = 3 // ~96ms sustained voice trigger (blocks single spikes/clicks)
-        private const val END_SILENCE_MS = 320L
-        private const val MIN_UTTERANCE_MS = 260L
-        private const val MAX_UTTERANCE_MS = 5500L
-        private const val MAX_UTTERANCE_MEDIA_MS = 3400L
         private const val BYTES_PER_MS = 32 // 16000 * 2 / 1000
 
         /**
@@ -314,8 +312,12 @@ class PassiveVoiceCaptureEngine(
             return stagingDir
         }
 
-        fun createPassiveAudioRecord(bufferSize: Int): AudioRecord? {
-            val sources = intArrayOf(
+        fun createPassiveAudioRecord(
+            bufferSize: Int,
+            preferredSource: Int = MediaRecorder.AudioSource.VOICE_RECOGNITION
+        ): AudioRecord? {
+            val sources = linkedSetOf(
+                preferredSource,
                 MediaRecorder.AudioSource.VOICE_RECOGNITION,
                 MediaRecorder.AudioSource.MIC
             )
@@ -334,6 +336,61 @@ class PassiveVoiceCaptureEngine(
                 }
             }
             return null
+        }
+
+        /**
+         * Runs a ~10 second ambient noise calibration (M2) and persists personalized VAD floors.
+         */
+        fun calibrateAmbientFloor(
+            context: Context,
+            durationMs: Long = 10_000L,
+            isCancelled: () -> Boolean = { false },
+            onProgress: (progressPct: Int) -> Unit = {}
+        ): Result<Pair<Double, Double>> {
+            val appCtx = context.applicationContext
+            val am = appCtx.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+            val route = MicAudioRouter.prepareRoute(appCtx, am)
+            val minBuf = AudioRecord.getMinBufferSize(
+                SAMPLE_RATE,
+                AudioFormat.CHANNEL_IN_MONO,
+                AudioFormat.ENCODING_PCM_16BIT
+            )
+            if (minBuf <= 0) return Result.failure(IOException("AudioRecord buffer invalid."))
+            val ar = createPassiveAudioRecord(maxOf(minBuf * 2, 8192), route.audioSource)
+                ?: return Result.failure(IOException("Microphone busy hai, thodi der baad try karein."))
+            MicAudioRouter.applyPreferredDevice(ar, route)
+
+            val chunk = ByteArray(CHUNK_BYTES)
+            val rmsSamples = mutableListOf<Double>()
+            val bandSamples = mutableListOf<Double>()
+            return try {
+                ar.startRecording()
+                val startMs = System.currentTimeMillis()
+                while (!isCancelled()) {
+                    val elapsed = System.currentTimeMillis() - startMs
+                    if (elapsed >= durationMs) break
+                    val read = ar.read(chunk, 0, chunk.size)
+                    if (read > 0) {
+                        rmsSamples.add(VoiceprintManager.computePcmRms(chunk, read))
+                        bandSamples.add(computeSpeechBandRms(chunk, read))
+                    }
+                    onProgress(((elapsed * 100L) / durationMs).toInt().coerceIn(0, 100))
+                }
+                if (isCancelled()) return Result.failure(IOException("Calibration cancelled"))
+                val (ambient, band) = VoiceConfig.calibrateFromSamples(rmsSamples, bandSamples)
+                VoiceConfig.saveCalibration(appCtx, ambient, band)
+                JarvisLogStore.log("VOICE_CAL", "Calibrated ambient=${ambient.toInt()} band=${band.toInt()} route='${route.deviceLabel}'")
+                Result.success(ambient to band)
+            } catch (e: Exception) {
+                Result.failure(e)
+            } finally {
+                try {
+                    if (ar.recordingState == AudioRecord.RECORDSTATE_RECORDING) ar.stop()
+                } catch (_: Exception) {
+                }
+                try { ar.release() } catch (_: Exception) {}
+                MicAudioRouter.releaseRoute(am)
+            }
         }
 
         fun parseVoskJson(jsonStr: String?): Triple<String, FloatArray?, Int> {
@@ -650,10 +707,20 @@ class PassiveVoiceCaptureEngine(
     private var dispatchInFlight = false
 
     @Volatile
+    private var restartRequested = false
+
+    @Volatile
     var forceForwardForChallenge = false
+
+    private val commandWindow = WakeWordDetector.CommandWindow()
 
     fun setDispatchInFlight(inFlight: Boolean) {
         dispatchInFlight = inFlight
+    }
+
+    fun requestRecorderRestart() {
+        restartRequested = true
+        captureActive = false
     }
 
     @Volatile
@@ -760,12 +827,7 @@ class PassiveVoiceCaptureEngine(
 
             if (!desiredListening || pausedForExecution || released) break
 
-            val audioMode = try {
-                audioManager.mode
-            } catch (_: Exception) {
-                AudioManager.MODE_NORMAL
-            }
-            val inActiveCall = audioMode == AudioManager.MODE_IN_CALL || audioMode == AudioManager.MODE_IN_COMMUNICATION
+            val inActiveCall = MicAudioRouter.isRealPhoneCallActive(audioManager)
             val canConcurrentInCall = com.jarvis.assistant.JarvisAccessibilityService.isServiceRunning
             if (inActiveCall && !canConcurrentInCall) {
                 notifyState(State.PAUSED, "Call chal rahi hai — mic paused")
@@ -773,15 +835,16 @@ class PassiveVoiceCaptureEngine(
                 continue
             }
 
-            if (SpeakerHelper.isAnySpeaking()) {
-                sleepQuietly(220L)
+            val hitZeroMute = runContinuousVadLoop()
+
+            if (restartRequested) {
+                restartRequested = false
+                sleepQuietly(180L)
                 continue
             }
 
-            val hitZeroMute = runContinuousVadLoop()
-
             if (desiredListening && !pausedForExecution && !released) {
-                sleepQuietly(if (inActiveCall && hitZeroMute) 3500L else 1000L)
+                sleepQuietly(if (inActiveCall && hitZeroMute) 3500L else 600L)
             }
         }
     }
@@ -827,8 +890,11 @@ class PassiveVoiceCaptureEngine(
         if (minBuf <= 0) return false
 
         val audioBufSize = maxOf(minBuf * 2, 8192)
-        val audioRecord = createPassiveAudioRecord(audioBufSize)
+        val voiceCfg = VoiceConfig.load(appContext)
+        val route = MicAudioRouter.prepareRoute(appContext, audioManager)
+        val audioRecord = createPassiveAudioRecord(audioBufSize, route.audioSource)
         if (audioRecord == null) {
+            MicAudioRouter.releaseRoute(audioManager)
             val now = System.currentTimeMillis()
             if (now - lastAudioInitWarnAtMs >= 30_000L) {
                 lastAudioInitWarnAtMs = now
@@ -836,6 +902,7 @@ class PassiveVoiceCaptureEngine(
             }
             return false
         }
+        MicAudioRouter.applyPreferredDevice(audioRecord, route)
 
         var aec: AcousticEchoCanceler? = null
         try {
@@ -856,11 +923,11 @@ class PassiveVoiceCaptureEngine(
         var activeSpeechMs = 0L
         var continuousActiveMs = 0L
         var lastContinuousPitchCheckMs = 0L
-        var utteranceStartBandFloor = 65.0
+        var utteranceStartBandFloor = voiceCfg.bandFloor
         var peakRms = 0.0
         var peakSpeechBandRms = 0.0
-        var ambientRmsFloor = 140.0
-        var bandFloorRms = 65.0
+        var ambientRmsFloor = voiceCfg.ambientFloor
+        var bandFloorRms = voiceCfg.bandFloor
         var consecutiveZeroFrames = 0
         var exitedDueToZeroMute = false
 
@@ -872,16 +939,15 @@ class PassiveVoiceCaptureEngine(
             }
 
             captureActive = true
-            val lockLabel = if (VoiceprintManager.isLockActive(appContext)) "Sirf Aapki Awaaz (Voice Lock ON)" else "Direct Voice (0-Pause)"
-            notifyState(State.LISTENING, "Hotstar/Reels ke saath sun raha hoon — $lockLabel")
+            restartRequested = false
+            val listeningMode = WakeWordDetector.getListeningMode(appContext)
+            val modeLabel = if (listeningMode == WakeWordDetector.ListeningMode.WAKE_WORD) "Wake \"Jarvis\"" else "Continuous"
+            val lockLabel = if (VoiceprintManager.isLockActive(appContext)) "Voice Lock ON" else "Direct"
+            notifyState(State.LISTENING, "${route.deviceLabel} • $modeLabel • $lockLabel")
+            JarvisLogStore.log("VOICE_ENGINE", "Recorder started route='${route.deviceLabel}' src=${route.audioSource} mode=$modeLabel ambient=${ambientRmsFloor.toInt()} band=${bandFloorRms.toInt()}")
 
-            while (desiredListening && captureActive && !pausedForExecution && !released) {
-                val mode = try {
-                    audioManager.mode
-                } catch (_: Exception) {
-                    AudioManager.MODE_NORMAL
-                }
-                val isInCallNow = mode == AudioManager.MODE_IN_CALL || mode == AudioManager.MODE_IN_COMMUNICATION
+            while (desiredListening && captureActive && !pausedForExecution && !released && !restartRequested) {
+                val isInCallNow = MicAudioRouter.isRealPhoneCallActive(audioManager)
                 if (isInCallNow && !com.jarvis.assistant.JarvisAccessibilityService.isServiceRunning) {
                     break
                 }
@@ -890,14 +956,28 @@ class PassiveVoiceCaptureEngine(
                 if (readBytes < 0) break
                 if (readBytes == 0) continue
 
-                if (SpeakerHelper.isAnySpeaking() || dispatchInFlight) {
+                // M6: Keep listening for "ruko/stop" interrupts even while TTS is speaking!
+                if (SpeakerHelper.isAnySpeaking()) {
+                    try {
+                        val hitEnd = recognizer.acceptWaveForm(chunk, readBytes)
+                        val heard = if (hitEnd) {
+                            parseVoskJson(recognizer.result).first
+                        } else {
+                            parseVoskPartial(recognizer.partialResult)
+                        }
+                        if (WakeWordDetector.isInterruptPhrase(heard)) {
+                            JarvisLogStore.log("VOICE_INTERRUPT", "Interrupt heard while speaking: '$heard'")
+                            recognizer.reset()
+                            onInterruptRequested?.invoke()
+                        }
+                    } catch (_: Exception) {
+                    }
                     if (inSpeech) {
                         inSpeech = false
                         onsetFrames = 0
                         activeSpeechMs = 0L
                         utterancePcm.reset()
                         spkAccumulator = SpkAccumulator()
-                        recognizer.reset()
                     }
                     preRoll.clear()
                     continue
@@ -933,8 +1013,8 @@ class PassiveVoiceCaptureEngine(
                         (bandFloorRms * 0.990 + minOf(speechRms, bandFloorRms * 2.5) * 0.010).coerceIn(28.0, 800.0)
                     }
 
-                    val onsetBandThreshold = maxOf(95.0, bandFloorRms * 2.15)
-                    val onsetRmsThreshold = maxOf(165.0, ambientRmsFloor * 1.75)
+                    val onsetBandThreshold = voiceCfg.computeOnsetBandThreshold(bandFloorRms)
+                    val onsetRmsThreshold = voiceCfg.computeOnsetRmsThreshold(ambientRmsFloor)
 
                     preRoll.addLast(chunk.copyOf(readBytes))
                     while (preRoll.size > PRE_ROLL_FRAMES) preRoll.removeFirst()
@@ -943,7 +1023,7 @@ class PassiveVoiceCaptureEngine(
                         onsetFrames++
                         if (rms > peakRms) peakRms = rms
                         if (speechRms > peakSpeechBandRms) peakSpeechBandRms = speechRms
-                        if (onsetFrames >= ONSET_FRAMES_REQUIRED) {
+                        if (onsetFrames >= voiceCfg.onsetFramesRequired) {
                             inSpeech = true
                             lastVoiceMs = now
                             activeSpeechMs = (onsetFrames * 32L)
@@ -973,8 +1053,8 @@ class PassiveVoiceCaptureEngine(
                 if (rms > peakRms) peakRms = rms
                 if (speechRms > peakSpeechBandRms) peakSpeechBandRms = speechRms
 
-                // Peak-proportional offset hysteresis ensures speech returns cleanly to silence in 320ms
-                val offsetBandThreshold = maxOf(78.0, utteranceStartBandFloor * 1.45, peakSpeechBandRms * 0.24)
+                // Peak-proportional offset hysteresis ensures speech returns cleanly to silence
+                val offsetBandThreshold = maxOf(58.0, utteranceStartBandFloor * 1.35, peakSpeechBandRms * 0.22)
                 if (speechRms >= offsetBandThreshold) {
                     lastVoiceMs = now
                     val chunkMs = (readBytes / BYTES_PER_MS).toLong()
@@ -984,10 +1064,10 @@ class PassiveVoiceCaptureEngine(
                     continuousActiveMs = 0L
                 }
 
-                // Self-healing bailout: if steady ambient noise keeps offset pinned for >1.4s without vocal pitch,
-                // exit immediately and lift noise floors instead of locking until MAX_UTTERANCE_MS (5.5s).
+                // Self-healing bailout: if steady ambient noise keeps offset pinned for >1.8s without vocal pitch,
+                // exit immediately and lift noise floors instead of locking until maxUtteranceMs.
                 var stuckNoiseBailout = false
-                if (continuousActiveMs >= 1400L && (now - lastContinuousPitchCheckMs) >= 480L) {
+                if (continuousActiveMs >= 1800L && (now - lastContinuousPitchCheckMs) >= 500L) {
                     lastContinuousPitchCheckMs = now
                     val curBytes = utterancePcm.toByteArray()
                     val tailBytes = if (curBytes.size > 19200) {
@@ -1007,12 +1087,12 @@ class PassiveVoiceCaptureEngine(
                 } catch (_: Exception) {
                     false
                 }
-                val maxCapMs = if (isMediaNow) MAX_UTTERANCE_MEDIA_MS else MAX_UTTERANCE_MS
+                val maxCapMs = if (isMediaNow) voiceCfg.maxUtteranceMediaMs else voiceCfg.maxUtteranceMs
                 val totalMs = (utterancePcm.size() / BYTES_PER_MS).toLong()
                 val silenceMs = now - lastVoiceMs
                 val endDetected = stuckNoiseBailout ||
-                    (totalMs >= (MIN_UTTERANCE_MS + 110L) && silenceMs >= END_SILENCE_MS) ||
-                    (voskFinal && totalMs >= 500L && silenceMs >= 200L) ||
+                    (totalMs >= (voiceCfg.minUtteranceMs + 110L) && silenceMs >= voiceCfg.endSilenceMs) ||
+                    (voskFinal && totalMs >= 500L && silenceMs >= 320L) ||
                     totalMs >= maxCapMs
 
                 if (endDetected) {
@@ -1040,10 +1120,10 @@ class PassiveVoiceCaptureEngine(
                     val clipPeakBandRms = peakSpeechBandRms
                     peakRms = 0.0
                     peakSpeechBandRms = 0.0
-                    val hadMeaningfulSignal = capturedMs >= MIN_UTTERANCE_MS &&
-                        capturedActiveMs >= 135L &&
-                        clipPeakBandRms >= 105.0 &&
-                        clipPeakRms >= 180.0
+                    val hadMeaningfulSignal = capturedMs >= voiceCfg.minUtteranceMs &&
+                        capturedActiveMs >= voiceCfg.minCapturedActiveMs &&
+                        clipPeakBandRms >= voiceCfg.minPeakBandRms &&
+                        clipPeakRms >= voiceCfg.minPeakRms
                     if (!hadMeaningfulSignal) continue
 
                     // Pre-dispatch human-voice periodicity check (never bypassed by Vosk noise hallucinations)
@@ -1053,6 +1133,33 @@ class PassiveVoiceCaptureEngine(
                             "Ignored non-speech ambient buffer dur=${capturedMs}ms peak=${clipPeakRms.toInt()} band=${clipPeakBandRms.toInt()} vosk='$voskText'"
                         )
                         continue
+                    }
+
+                    // M3: On-device wake-word gate (in WAKE_WORD mode, skip cloud unless "Jarvis" or active 7s window)
+                    val curMode = WakeWordDetector.getListeningMode(appContext)
+                    val gate = WakeWordDetector.evaluateGate(
+                        voskHint = voskText,
+                        mode = curMode,
+                        commandWindow = commandWindow,
+                        forceForward = forceForwardForChallenge
+                    )
+                    if (gate.openWindow) {
+                        playWakeBeep()
+                        JarvisLogStore.log("VOICE_WAKE", "Wake word heard ('$voskText') — 7s command window OPEN.")
+                        mainHandler.post { onWakeWordWindowOpened?.invoke() }
+                        continue
+                    }
+                    if (!gate.shouldForward) {
+                        JarvisLogStore.log("VOICE_WAKE", "Dropped (${gate.reason}) dur=${capturedMs}ms vosk='$voskText'")
+                        continue
+                    }
+                    if (gate.wakeWordDetected && gate.strippedHint.isNotBlank()) {
+                        playWakeBeep()
+                        voskText = gate.strippedHint
+                    }
+                    if (gate.isInterrupt && dispatchInFlight) {
+                        JarvisLogStore.log("VOICE_INTERRUPT", "Interrupt heard during dispatch: '$voskText'")
+                        onInterruptRequested?.invoke()
                     }
 
                     // Only re-run slow CPU Vosk pass if Acoustic profile is absent (legacy v1.3.6 enrollment)
@@ -1109,8 +1216,7 @@ class PassiveVoiceCaptureEngine(
                         "Forward tier=${verification.tier} (${verification.reason}) sim=${"%.2f".format(verification.similarity)} dur=${capturedMs}ms wav=${wavBytes.size / 1024}KB media=$isMediaPlaying inCall=$isInCallNow vosk='$voskText'"
                     )
 
-                    // Gate duplicate dispatches while AudioRecord stays warm in memory (0ms reopen latency!)
-                    dispatchInFlight = true
+                    // Non-blocking enqueue so AudioRecord keeps listening while LLM/tool executes (M6)
                     val captured = CapturedUtterance(
                         wavBytes = wavBytes,
                         voskHint = voskText,
@@ -1133,8 +1239,30 @@ class PassiveVoiceCaptureEngine(
             }
             try { aec?.release() } catch (_: Exception) {}
             try { audioRecord.release() } catch (_: Exception) {}
+            MicAudioRouter.releaseRoute(audioManager)
         }
         return exitedDueToZeroMute
+    }
+
+    private fun parseVoskPartial(jsonStr: String?): String {
+        if (jsonStr.isNullOrBlank()) return ""
+        return try {
+            val obj = JsonParser.parseString(jsonStr).asJsonObject
+            obj.get("partial")?.takeIf { it.isJsonPrimitive }?.asString?.trim().orEmpty()
+        } catch (_: Exception) {
+            ""
+        }
+    }
+
+    private fun playWakeBeep() {
+        try {
+            val tg = ToneGenerator(AudioManager.STREAM_NOTIFICATION, 45)
+            tg.startTone(ToneGenerator.TONE_PROP_BEEP, 90)
+            mainHandler.postDelayed({
+                try { tg.release() } catch (_: Exception) {}
+            }, 180L)
+        } catch (_: Exception) {
+        }
     }
 
     private fun cleanupNativeResources() {

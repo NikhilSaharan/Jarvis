@@ -6,10 +6,12 @@ import com.jarvis.assistant.BuildConfig
 import com.jarvis.assistant.JarvisAccessibilityService
 import com.jarvis.assistant.brain.GeminiBrain
 import com.jarvis.assistant.brain.GroqFastBrain
+import com.jarvis.assistant.brain.LocalCommandMatcher
 import com.jarvis.assistant.debug.JarvisLogStore
 import com.jarvis.assistant.memory.JarvisMemoryManager
 import com.jarvis.assistant.scheduler.ScheduledTaskManager
 import com.jarvis.assistant.security.AutoUnlockManager
+import com.jarvis.assistant.voice.MicAudioRouter
 import com.jarvis.assistant.voice.SpeakerHelper
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -100,12 +102,7 @@ class JarvisCommandExecutor(
     }
 
     private fun isInActiveAudioCall(): Boolean {
-        return try {
-            val m = audioManager.mode
-            m == AudioManager.MODE_IN_CALL || m == AudioManager.MODE_IN_COMMUNICATION
-        } catch (_: Exception) {
-            false
-        }
+        return MicAudioRouter.isRealPhoneCallActive(audioManager)
     }
 
     private fun speakSafely(text: String) {
@@ -125,7 +122,7 @@ class JarvisCommandExecutor(
             AudioManager.MODE_NORMAL
         }
         val isRinging = audioMode == AudioManager.MODE_RINGTONE
-        val inCall = audioMode == AudioManager.MODE_IN_CALL || audioMode == AudioManager.MODE_IN_COMMUNICATION
+        val inCall = MicAudioRouter.isRealPhoneCallActive(audioManager)
         val raw = if (isRinging || inCall) {
             acc?.dumpAllWindowsElementsSummary() ?: acc?.dumpScreenElementsSummary() ?: ""
         } else {
@@ -160,6 +157,12 @@ class JarvisCommandExecutor(
 
         scope.launch {
             try {
+                val localMatch = LocalCommandMatcher.match(clean, isInActiveCall = isInActiveAudioCall())
+                if (localMatch != null) {
+                    JarvisLogStore.log("CORE", "Local fast match (zero LLM): ${localMatch.toolName}(${localMatch.toolArgs ?: emptyMap()})")
+                    dispatchDecision(localMatch)
+                    return@launch
+                }
                 JarvisLogStore.log("CORE", "Brain: Analyzing with Gemini AI...")
                 val screenContext = buildScreenContextForBrain()
                 val decision = geminiBrain.processCommand(clean, screenContext)
