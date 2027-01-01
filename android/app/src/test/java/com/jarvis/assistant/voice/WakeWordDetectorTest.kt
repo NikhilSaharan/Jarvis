@@ -13,6 +13,8 @@ class WakeWordDetectorTest {
         assertTrue(WakeWordDetector.containsWakeWord("Hey Jarvis, agli reel chalao"))
         assertTrue(WakeWordDetector.containsWakeWord("ओके जार्विस वॉल्यूम कम करो"))
         assertTrue(WakeWordDetector.containsWakeWord("جاروس اگلی ریل"))
+        assertTrue(WakeWordDetector.containsWakeWord("charges"))
+        assertTrue(WakeWordDetector.containsWakeWord("charvis agli reel"))
         assertFalse(WakeWordDetector.containsWakeWord("agli reel chalao"))
 
         assertEquals("agli reel chalao", WakeWordDetector.stripWakeWord("Hey Jarvis, agli reel chalao"))

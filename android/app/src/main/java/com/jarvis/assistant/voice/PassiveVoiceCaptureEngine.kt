@@ -905,11 +905,14 @@ class PassiveVoiceCaptureEngine(
         MicAudioRouter.applyPreferredDevice(audioRecord, route)
 
         var aec: AcousticEchoCanceler? = null
-        try {
-            if (AcousticEchoCanceler.isAvailable()) {
-                aec = AcousticEchoCanceler.create(audioRecord.audioSessionId)?.apply { enabled = true }
+        // Avoid double-AEC over Bluetooth SCO (headsets already apply DSP; Android AEC can mute soft voice)
+        if (!route.useBluetooth) {
+            try {
+                if (AcousticEchoCanceler.isAvailable()) {
+                    aec = AcousticEchoCanceler.create(audioRecord.audioSessionId)?.apply { enabled = true }
+                }
+            } catch (_: Exception) {
             }
-        } catch (_: Exception) {
         }
 
         val chunk = ByteArray(CHUNK_BYTES)
@@ -991,7 +994,12 @@ class PassiveVoiceCaptureEngine(
                     val maxZeros = if (isInCallNow) 45 else 120
                     if (consecutiveZeroFrames >= maxZeros) {
                         if (!isInCallNow) {
-                            JarvisLogStore.log("VOICE_ENGINE_WARN", "Mic stream muted (digital zero); restarting AudioRecord.")
+                            if (route.useBluetooth) {
+                                MicAudioRouter.notifyBluetoothMuted(audioManager)
+                                restartRequested = true
+                            } else {
+                                JarvisLogStore.log("VOICE_ENGINE_WARN", "Mic stream muted (digital zero); restarting AudioRecord.")
+                            }
                         }
                         exitedDueToZeroMute = true
                         break

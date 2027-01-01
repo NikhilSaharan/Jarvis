@@ -57,6 +57,11 @@ object MicAudioRouter {
     @Volatile
     private var commDeviceSetByUs: Boolean = false
 
+    @Volatile
+    private var btMutedFallbackUntilMs: Long = 0L
+
+    private const val BT_MUTE_FALLBACK_COOLDOWN_MS = 60_000L
+
     private var deviceCallback: AudioDeviceCallback? = null
     private var scoReceiver: BroadcastReceiver? = null
     private var callbackAudioManager: AudioManager? = null
@@ -75,8 +80,24 @@ object MicAudioRouter {
             .edit()
             .putString(KEY_INPUT_MODE, mode.prefValue)
             .apply()
+        btMutedFallbackUntilMs = 0L
         JarvisLogStore.log("AUDIO_ROUTE", "Mic input mode updated to ${mode.prefValue}")
     }
+
+    /**
+     * Called when Bluetooth SCO stream produces digital zeros (common on OnePlus CPH2467 HAL).
+     * Temporarily falls back to Phone Mic so soft voice isn't silently dropped.
+     */
+    fun notifyBluetoothMuted(audioManager: AudioManager) {
+        if (!jarvisOwnsAudioRoute) return
+        btMutedFallbackUntilMs = System.currentTimeMillis() + BT_MUTE_FALLBACK_COOLDOWN_MS
+        releaseRoute(audioManager)
+        activeDeviceLabel = "Phone Mic (BT muted fallback)"
+        safeLog("BT stream muted (digital zero); falling back to Phone Mic for 60s.")
+    }
+
+    internal fun isBtFallbackActive(nowMs: Long = System.currentTimeMillis()): Boolean =
+        nowMs < btMutedFallbackUntilMs
 
     fun hasBluetoothConnectPermission(context: Context): Boolean {
         return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
@@ -177,8 +198,17 @@ object MicAudioRouter {
             )
         }
 
-        val btDevice = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            if (hasBtPerm) findBluetoothCommDeviceApi31(audioManager) else null
+        val btDevice = if (isBtFallbackActive()) {
+            null
+        } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            if (hasBtPerm) {
+                val devs = try { audioManager.availableCommunicationDevices } catch (_: Exception) { emptyList() }
+                if (devs.isNotEmpty()) {
+                    val summary = devs.joinToString(", ") { "${it.productName}(id=${it.id},t=${it.type})" }
+                    safeLog("Comm devices: $summary")
+                }
+                findBluetoothCommDeviceApi31(audioManager)
+            } else null
         } else {
             findBluetoothInputDeviceLegacy(audioManager)
         }
@@ -187,6 +217,7 @@ object MicAudioRouter {
         if (!useBt || btDevice == null) {
             releaseRoute(audioManager)
             val fallbackLabel = when {
+                isBtFallbackActive() -> "Phone Mic (BT muted fallback)"
                 mode == InputMode.BUDS && !hasBtPerm -> "Phone Mic (BT perm missing)"
                 mode == InputMode.BUDS -> "Phone Mic (Buds disconnected)"
                 else -> "Phone Mic"
@@ -304,6 +335,7 @@ object MicAudioRouter {
             val cb = object : AudioDeviceCallback() {
                 override fun onAudioDevicesAdded(addedDevices: Array<out AudioDeviceInfo>?) {
                     if (hasRelevantBluetoothDevice(addedDevices)) {
+                        btMutedFallbackUntilMs = 0L
                         safeLog("Bluetooth audio device connected; requesting recorder restart.")
                         routeChangeCallback?.invoke()
                     }

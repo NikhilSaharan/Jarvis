@@ -19,7 +19,7 @@ object WakeWordDetector {
     }
 
     private val WAKE_WORD_REGEX = Regex(
-        """(?i)(?:^|\s)(?:(?:hey|hi|ok|okay|oye|hello|sun|suno|हे|ओके|सुनो)\s+)?(?:jarvis|jarvish|jarves|jervis|jarviz|जार्विस|जारविस|جاروس)(?=\s|$|[,.!?।])"""
+        """(?i)(?:^|\s)(?:(?:hey|hi|ok|okay|oye|hello|sun|suno|हे|ओके|सुनो)\s+)?(?:jarvis|jarviss|jarvish|jarves|jarwish|jervis|jarviz|charvis|javis|jaavis|darvis|garvis|charges|jar\s+vis|jar\s+this|जार्विस|जारविस|جاروس)(?=\s|$|[,.!?।])"""
     )
 
     private val INTERRUPT_PHRASES = setOf(

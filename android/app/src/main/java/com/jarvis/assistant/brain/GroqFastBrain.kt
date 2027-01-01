@@ -28,8 +28,8 @@ class GroqFastBrain(
     private val apiKey: String,
     private val memoryManager: JarvisMemoryManager? = null,
     private val baseUrl: String = DEFAULT_BASE_URL,
-    private val sttCooldownTracker: ModelCooldownTracker = ModelCooldownTracker(),
-    private val chatCooldownTracker: ModelCooldownTracker = ModelCooldownTracker()
+    private val sttCooldownTracker: ModelCooldownTracker = sharedSttCooldown,
+    private val chatCooldownTracker: ModelCooldownTracker = sharedChatCooldown
 ) {
 
     private val client = OkHttpClient.Builder()
@@ -88,7 +88,11 @@ class GroqFastBrain(
             return@withContext FastTranscription(false, "", 1.0f, -2.0f, 0f, 0L)
         }
         val fileBody = wavBytes.toRequestBody(wavMediaType)
-        val candidates = sttCooldownTracker.orderedAvailable(sttModels)
+        val candidates = sttCooldownTracker.availableOnly(sttModels)
+        if (candidates.isEmpty()) {
+            safeLog("GROQ_COOLDOWN", "All Whisper models cooling down; skipping straight to Gemini in 0ms.")
+            return@withContext FastTranscription(false, "", 1.0f, -2.0f, 0f, 0L)
+        }
         for (sttModel in candidates) {
             val t0 = System.currentTimeMillis()
             try {
@@ -163,6 +167,8 @@ class GroqFastBrain(
         const val DEFAULT_BASE_URL = "https://api.groq.com"
         const val HINGLISH_STT_PROMPT =
             "Hinglish commands: reel, next reel, like karo, Instagram, WhatsApp, YouTube, volume, call"
+        private val sharedSttCooldown = ModelCooldownTracker()
+        private val sharedChatCooldown = ModelCooldownTracker()
     }
 
     private fun compactScreenSummary(raw: String): String {
@@ -173,7 +179,11 @@ class GroqFastBrain(
 
     private fun callChatJson(systemPrompt: String, userMessage: String): Pair<JsonObject, Triple<String, Long, String>>? {
         val specById = chatModels.associateBy { it.id }
-        val availableIds = chatCooldownTracker.orderedAvailable(chatModels.map { it.id })
+        val availableIds = chatCooldownTracker.availableOnly(chatModels.map { it.id })
+        if (availableIds.isEmpty()) {
+            safeLog("GROQ_COOLDOWN", "All Groq chat models cooling down; skipping straight to Gemini.")
+            return null
+        }
         for (modelId in availableIds) {
             val spec = specById[modelId] ?: continue
             val forcePlainRetry = if (spec.supportsJsonFormat) booleanArrayOf(true, false) else booleanArrayOf(false)

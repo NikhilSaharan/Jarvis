@@ -65,34 +65,37 @@ class GroqFastBrainTest {
     }
 
     @Test
-    fun transcribeFast_429PutsModelOnCooldownAndNextCallSkipsIt() = runBlocking {
+    fun transcribeFast_429PutsModelOnCooldownAndSkipsAllWhenExhausted() = runBlocking {
         server.enqueue(MockResponse().setResponseCode(429).addHeader("Retry-After", "30"))
-        server.enqueue(
-            MockResponse().setResponseCode(200).setBody(
-                """{"text":"volume up","segments":[{"no_speech_prob":0.01,"avg_logprob":-0.10,"compression_ratio":1.0}]}"""
-            )
-        )
-        server.enqueue(
-            MockResponse().setResponseCode(200).setBody(
-                """{"text":"volume down","segments":[{"no_speech_prob":0.01,"avg_logprob":-0.10,"compression_ratio":1.0}]}"""
-            )
-        )
+        server.enqueue(MockResponse().setResponseCode(429).addHeader("Retry-After", "30"))
 
         val first = brain.transcribeFast(dummyWav)
-        assertTrue(first.ok)
-        assertEquals("volume up", first.text)
+        assertFalse(first.ok)
         assertTrue(sttCooldown.isCoolingDown("whisper-large-v3-turbo"))
+        assertTrue(sttCooldown.isCoolingDown("whisper-large-v3"))
+        assertEquals(2, server.requestCount)
 
         val req1 = server.takeRequest().body.readUtf8()
         val req2 = server.takeRequest().body.readUtf8()
         assertTrue(req1.contains("whisper-large-v3-turbo"))
         assertTrue(req2.contains("whisper-large-v3") && !req2.contains("whisper-large-v3-turbo"))
 
-        // Subsequent call must go straight to fallback model without hitting 429'd turbo
+        // While both are cooling down, next call must skip Groq in 0ms (0 extra HTTP requests)
         val second = brain.transcribeFast(dummyWav)
-        assertTrue(second.ok)
-        val req3 = server.takeRequest().body.readUtf8()
-        assertTrue(req3.contains("whisper-large-v3") && !req3.contains("whisper-large-v3-turbo"))
+        assertFalse(second.ok)
+        assertEquals(2, server.requestCount)
+
+        // After cooldown expires, requests resume with turbo default
+        fakeNowMs += 31_000L
+        server.enqueue(
+            MockResponse().setResponseCode(200).setBody(
+                """{"text":"volume down","segments":[{"no_speech_prob":0.01,"avg_logprob":-0.10,"compression_ratio":1.0}]}"""
+            )
+        )
+        val third = brain.transcribeFast(dummyWav)
+        assertTrue(third.ok)
+        assertEquals("volume down", third.text)
+        assertEquals(3, server.requestCount)
     }
 
     @Test

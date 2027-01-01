@@ -1,6 +1,6 @@
 {
-  "versionCode": 38,
-  "versionName": "1.3.13",
+  "versionCode": 39,
+  "versionName": "1.3.14",
   "apkUrl": "https://github.com/NikhilSaharan/Jarvis/releases/download/latest/app-debug.apk",
-  "changelog": "Phase 2 (Mic, Buds, Wake Word & Queue): Bluetooth buds mic routing Auto/Buds/Phone with BLE/SCO & call-mode trap fix (M1), softer calibrated VAD + 10s room calibration (M2), on-device 'Jarvis' wake word + 7s window + beep + continuous toggle (M3), non-blocking queue + always-heard ruko/stop interrupt + 650ms pause & 8-9.5s clip limits (M6)."
+  "changelog": "Soft-voice & Bluetooth log-driven fixes (v1.3.14): lowered pitch-activity & soft-speech gain thresholds (120 RMS, peak 380, up to 4x boost), added Vosk phonetic wake variants ('charges'/'charvis'), auto BT-muted fallback to Phone Mic + disabled double AEC on BT SCO, and 0ms Groq skip when all Whisper models are on 429 cooldown."
 }

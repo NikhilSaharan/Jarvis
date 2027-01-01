@@ -42,6 +42,14 @@ class ModelCooldownTracker(
     }
 
     /**
+     * Returns ONLY models that are not currently cooling down (empty if all are rate-limited).
+     */
+    fun availableOnly(models: List<String>): List<String> {
+        if (models.isEmpty()) return emptyList()
+        return models.filter { !isCoolingDown(it) }
+    }
+
+    /**
      * Returns models that are currently ready in preferred order.
      * If all models are cooling down, returns the single model whose cooldown expires soonest.
      */

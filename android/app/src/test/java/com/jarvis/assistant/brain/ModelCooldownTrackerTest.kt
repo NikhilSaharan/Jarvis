@@ -43,5 +43,6 @@ class ModelCooldownTrackerTest {
         tracker.markRateLimited("model-a", "60")
         tracker.markRateLimited("model-b", "5")
         assertEquals(listOf("model-b"), tracker.orderedAvailable(models))
+        assertTrue(tracker.availableOnly(models).isEmpty())
     }
 }
